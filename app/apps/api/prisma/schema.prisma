@@ -15,6 +15,7 @@ model User {
   sessions     Session[]
   memberships  RoomMember[]
   messages     Message[]
+  createdRooms Room[]
 }
 
 model Session {
@@ -41,19 +42,21 @@ model Room {
   createdAt DateTime     @default(now())
   // B1: highest per-room message sequence handed out so far.
   lastSeq   Int          @default(0)
-  // C3: who may rename or delete the room. A plain column (no FK): account lifecycle (C5) must
-  // not decide room ownership data. Rooms without an owner (pre-migration rows) are read-only.
-  createdById  String?
+  // C3: the original creator is separate from the current owner's membership role.
+  createdById String?
+  createdBy User? @relation(fields: [createdById], references: [id], onDelete: SetNull)
   // C2: denormalized for the activity sort and the list display. Set on creation and advanced in
   // the message-save transaction, so no aggregate query is needed to order or show rooms.
   lastMessageAt DateTime?
   memberCount   Int      @default(0)
-  // C3: soft delete. Every room read filters this out; memberships are removed with it.
+  // C3: soft delete. Every room read filters this out; memberships and history are retained.
   deletedAt DateTime?
   members   RoomMember[]
   messages  Message[]
 
   @@index([lastMessageAt, id])
+  @@index([createdAt, id])
+  @@index([createdById])
 }
 
 model RoomMember {

@@ -106,7 +106,11 @@ const room = {
   memberCount: 2,
   isMember: true,
   role: "member",
-  lastRead: null,
+  createdBy: null,
+  lastMessageAt: null,
+  unreadCount: 0,
+  lastReadMessageId: null,
+  lastReadSeq: null,
 };
 
 function row(seq: number, extra: Partial<ChatMessage> = {}): ChatMessage {
@@ -139,10 +143,11 @@ describe("RoomPage message flow (B1)", () => {
   }>;
   const afterSeqReads: number[] = [];
 
-  function renderRoom(): void {
-    const queryClient = new QueryClient({
+  function renderRoom(
+    queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
-    });
+    }),
+  ): void {
     render(
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
@@ -201,7 +206,7 @@ describe("RoomPage message flow (B1)", () => {
     hub.roomGet.mockResolvedValue({ ok: true, json: async () => room });
     hub.readPut.mockResolvedValue({
       ok: true,
-      json: async () => ({ lastReadMessageId: null }),
+      json: async () => ({ lastReadMessageId: null, lastReadSeq: null }),
     });
     hub.joinPost.mockResolvedValue({ ok: true, json: async () => ({}) });
     hub.leaveDelete.mockResolvedValue({ ok: true });
@@ -424,6 +429,24 @@ describe("RoomPage message flow (B1)", () => {
     expect(textCount("메시지 4")).toBe(1);
     expect(textCount("메시지 5")).toBe(1);
     expect(afterSeqReads).toEqual([3]);
+  });
+
+  it("starts a late visit from the highest cached seq across the legacy history pages", async () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["messages", room.id], {
+      pages: [
+        { messages: [row(4)], nextCursor: "m4" },
+        { messages: [row(5), row(3)], nextCursor: null },
+      ],
+      pageParams: [undefined, "m4"],
+    });
+    server.push(row(4), row(5), row(6));
+    hub.currentReady = [{ roomId: room.id, lastSeq: 6 }];
+    renderRoom(queryClient);
+    expect(await screen.findByText("메시지 6")).toBeTruthy();
+    expect(afterSeqReads).toEqual([5]);
+    expect(hub.messagesGet).toHaveBeenCalledOnce();
+    for (const seq of [3, 4, 5, 6]) expect(textCount(`메시지 ${seq}`)).toBe(1);
   });
 
   it("merges a live row during the reconnect read and recovers a lost tail on the next 30-second poll", async () => {

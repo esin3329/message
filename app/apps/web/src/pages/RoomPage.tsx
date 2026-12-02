@@ -120,16 +120,12 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   // C1: the room screen reads one room, not the whole list.
   const roomQuery = useQuery({
     queryKey: ["room", roomId],
-    queryFn: async (): Promise<RoomDetail> => {
+    queryFn: async (): Promise<RoomDetail | null> => {
       const response = await api.api.rooms[":id"].$get({
         param: { id: roomId },
       });
-      if (!response.ok)
-        throw new Error(
-          response.status === 404
-            ? "대화방을 찾을 수 없습니다"
-            : "대화방을 불러오지 못했습니다",
-        );
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error("대화방을 불러오지 못했습니다");
       return response.json();
     },
   });
@@ -137,9 +133,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const member = Boolean(room?.isMember);
   // C4: seed this visit's read position once, from the room detail.
   useEffect(() => {
-    if (!room || entryReadSet.current) return;
+    if (!room?.isMember || entryReadSet.current) return;
     entryReadSet.current = true;
-    const start = room.lastRead ? room.lastRead.seq : 0;
+    const start = room.lastReadSeq ?? 0;
     setEntryReadSeq(start);
     setReadSeq(start);
   }, [room]);
@@ -248,9 +244,12 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
           boundary,
         });
     }
-    if (entryReadSeq >= 1 && readSeq !== null && readSeq <= entryReadSeq) {
+    if (readSeq !== null && readSeq <= entryReadSeq) {
       const index = marked.findIndex(
-        (row) => row.kind === "message" && row.message.seq > entryReadSeq,
+        (row) =>
+          row.kind === "message" &&
+          row.message.seq > entryReadSeq &&
+          row.message.senderId !== userId,
       );
       if (index >= 0)
         marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
@@ -272,6 +271,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   // InfiniteQuery can still replace data while loading initial or older history (N04).
   // Incremental sync merges into the current cache after any such write.
   const pendingHistoryMerge = useRef<ChatMessage[]>([]);
+  const initialHeadSet = useRef(false);
   const updateMessages = useCallback(
     (batch: ChatMessage[]) => {
       const key = ["messages", roomId] as const;
@@ -334,11 +334,17 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     if (!current) return;
     const buffered = pendingHistoryMerge.current.splice(0);
     if (buffered.length) updateMessages(buffered);
-    const newest = current.pages[0]?.messages.reduce(
-      (head, message) => Math.max(head, message.seq),
+    if (initialHeadSet.current) return;
+    initialHeadSet.current = true;
+    const newest = current.pages.reduce(
+      (head, page) =>
+        page.messages.reduce(
+          (seq, message) => Math.max(seq, message.seq),
+          head,
+        ),
       0,
     );
-    seqSync.init(newest ?? 0);
+    seqSync.init(newest);
   }, [queryClient, roomId, seqSync, updateMessages]);
 
   useEffect(() => {
@@ -387,14 +393,15 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         });
         const offDeleted = onRoomDeleted((update) => {
           if (update.roomId !== roomId) return;
+          queryClient.setQueryData(["room", roomId], null);
           void queryClient.invalidateQueries({ queryKey: ["rooms"] });
           navigate("/rooms");
         });
         const offMembers = onMemberChanged((change) => {
           if (change.roomId !== roomId) return;
-          queryClient.setQueryData<RoomDetail>(["room", roomId], (current) =>
-            current ? { ...current, memberCount: change.memberCount } : current,
-          );
+          // A former owner's departure can also change the caller's role.
+          void queryClient.invalidateQueries({ queryKey: ["room", roomId] });
+          void queryClient.invalidateQueries({ queryKey: ["rooms"] });
         });
         cleanup = () => {
           offMessages();
@@ -472,6 +479,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       );
       return;
     }
+    queryClient.setQueryData(["room", roomId], await response.json());
     setRenaming(false);
     setActionError("");
     await queryClient.invalidateQueries({ queryKey: ["rooms"] });
@@ -576,37 +584,58 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const timer = window.setTimeout(() => {
       if (lastMarkedSeq.current >= seq) return;
       lastMarkedSeq.current = seq;
-      setReadSeq((current) => Math.max(current ?? 0, seq));
       void api.api.rooms[":id"].read
         .$put({ param: { id: roomId }, json: { messageId: id } })
-        .then((response) => {
-          if (response.ok) return;
-          // The position did not stick; let a later row retry the mark.
-          if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+        .then(async (response) => {
+          if (!response.ok) {
+            if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+            return;
+          }
+          const mark = await response.json();
+          setReadSeq((current) =>
+            Math.max(current ?? 0, mark.lastReadSeq ?? seq),
+          );
+          queryClient.setQueryData<RoomDetail | null>(
+            ["room", roomId],
+            (current) =>
+              current && (current.lastReadSeq ?? 0) < (mark.lastReadSeq ?? 0)
+                ? { ...current, ...mark }
+                : current,
+          );
+          await queryClient.invalidateQueries({ queryKey: ["rooms"] });
         })
         .catch(() => {
           if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
         });
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [member, readSeq, atBottom, documentVisible, messages, roomId]);
+  }, [
+    member,
+    readSeq,
+    atBottom,
+    documentVisible,
+    messages,
+    roomId,
+    queryClient,
+  ]);
 
+  const roomError = roomQuery.error?.message ?? "대화방을 찾을 수 없습니다";
   useDocumentTitle(
     roomQuery.isPending
       ? "불러오는 중"
-      : room && user
+      : room && user && !roomQuery.isError
         ? room.name
-        : "대화방을 찾을 수 없습니다",
+        : roomError,
   );
   const headingRef = useFocusOnMount<HTMLHeadingElement>(!roomQuery.isPending);
 
   if (roomQuery.isPending)
     return <main className="loading-screen">대화방 불러오는 중…</main>;
-  if (!room || !user)
+  if (roomQuery.isError || !room || !user)
     return (
       <main className="loading-screen">
         <h1 ref={headingRef} tabIndex={-1}>
-          대화방을 찾을 수 없습니다.
+          {roomError}.
         </h1>
         <Link to="/rooms">목록으로</Link>
       </main>
