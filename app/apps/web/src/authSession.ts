@@ -204,6 +204,7 @@ export function createAuthSession(
     } else if (message.type === "login") {
       needsLogin = null;
       adopt(message.session, { broadcast: false, notify: false });
+      shared = null;
       emit({
         type: "peer-login",
         user: message.user,
@@ -221,6 +222,10 @@ export function createAuthSession(
   // land after the one that follows it (A1).
   async function attempt(requestedAt: number): Promise<Attempt> {
     const run = async (): Promise<Attempt> => {
+      // We may have waited for the lock; the answer of whoever held it reaches us through the
+      // channel as a separate task, so give it one turn to land before deciding.
+      if (deps.now() > requestedAt)
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
       // Another tab (or an earlier request of this one) got a fresh token while we waited.
       if (
         shared &&
@@ -352,7 +357,9 @@ export function createAuthSession(
     const startedAt = deps.now();
     const startEpoch = epoch;
     const result = await attempt(startedAt);
-    if (startEpoch !== epoch) return { status: "unavailable" };
+    // A token that arrived meanwhile (another tab refreshed, or a login) already answers this.
+    if (startEpoch !== epoch)
+      return session ? { status: "ok", session } : { status: "unavailable" };
     if (result.kind === "ok") {
       adopt(result.session, { broadcast: !result.reused, notify: true });
       return { status: "ok", session: result.session };
@@ -446,10 +453,12 @@ export function createAuthSession(
     refresh,
     recoverFromUnauthorized,
     attach,
-    // The first refresh was answered by a successful login or by the cookie restore.
+    // A login in this tab. Its token is not "newer than a refresh request" for the reuse check:
+    // only tokens that arrive from refreshes or from other tabs are shared.
     signIn(user: User, next: Session): void {
       needsLogin = null;
       adopt(next, { broadcast: false, notify: false });
+      shared = null;
       announce({ type: "login", user, session: next });
     },
     // The user logged out here: forget the session and tell the other tabs.
