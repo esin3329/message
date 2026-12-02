@@ -112,13 +112,8 @@ describe("reconnect backfill over the real API (B2)", () => {
     // The visit begins with the first history page ending at seq 1000 (the cache baseline).
     sync.init(baseline);
     // The reconnect reports the room head through session:ready.
-    const { socket, ready } = await connectOnSessionReady(
-      realtime.url,
-      bob,
-      (target) => {
-        target.on("message:new", (message) => sync.receive(message));
-      },
-    );
+    const { socket, ready } = await connectOnSessionReady(realtime.url, bob);
+    socket.on("message:new", (message) => sync.receive(message));
     onTestFinished(() => {
       socket.disconnect();
     });

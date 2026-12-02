@@ -217,16 +217,11 @@ describe("receiver recovery of lost broadcasts (B1)", () => {
     });
     sync.init(baseline);
     const connectReceiver = async (): Promise<TestSocket> => {
-      const { socket, ready } = await connectOnSessionReady(
-        realtime.url,
-        bob,
-        (target) => {
-          target.on("message:new", (message) => {
-            if (message.roomId === roomId) sync.receive(message);
-          });
-          target.on("disconnect", () => sync.onSessionReady(null));
-        },
-      );
+      const { socket, ready } = await connectOnSessionReady(realtime.url, bob);
+      socket.on("message:new", (message) => {
+        if (message.roomId === roomId) sync.receive(message);
+      });
+      socket.on("disconnect", () => sync.onSessionReady(null));
       sync.onSessionReady(
         ready.rooms.find((room) => room.roomId === roomId)!.lastSeq,
       );

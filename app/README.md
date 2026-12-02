@@ -17,9 +17,9 @@
 
 ## 구성
 
-| 위치 | 역할 | 주소 |
-| --- | --- | --- |
-| `apps/web` | React, Vite | http://localhost:5173 |
+| 위치       | 역할                            | 주소                  |
+| ---------- | ------------------------------- | --------------------- |
+| `apps/web` | React, Vite                     | http://localhost:5173 |
 | `apps/api` | Hono, Prisma, SQLite, Socket.IO | http://localhost:3000 |
 
 개발 중에는 `localhost`를 쓴다. 웹 개발 서버(`dev`, `preview`)가 `/api`와 `/socket.io`를 API로 프록시하므로 브라우저는 http://localhost:5173 한 출처만 본다. 웹을 API와 다른 출처에 배포하려면 빌드 때 `VITE_API_ORIGIN`(예: `https://api.example.com`)을 주고 API의 `CORS_ORIGINS`에 웹 출처를 넣는다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
@@ -57,22 +57,22 @@ cp apps/api/.env.example apps/api/.env
 
 `apps/api/.env`에서 세 값을 맞춘다.
 
-| 변수 | 설정 |
-| --- | --- |
-| `DATABASE_URL` | `apps/api/dev.db`를 가리키는 절대 `file:` URL. 이 체크아웃은 `file:C:/project/message/app/apps/api/dev.db` |
-| `JWT_SECRET` | 32바이트 이상의 난수. 예제 문구를 그대로 두지 않는다. |
-| `REFRESH_DERIVE_KEY` | 32바이트 이상의 난수. `JWT_SECRET`과 다른 값. refresh 유예 구간의 후속 토큰 계산에 쓴다. |
+| 변수                 | 설정                                                                                                       |
+| -------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`       | `apps/api/dev.db`를 가리키는 절대 `file:` URL. 이 체크아웃은 `file:C:/project/message/app/apps/api/dev.db` |
+| `JWT_SECRET`         | 32바이트 이상의 난수. 예제 문구를 그대로 두지 않는다.                                                      |
+| `REFRESH_DERIVE_KEY` | 32바이트 이상의 난수. `JWT_SECRET`과 다른 값. refresh 유예 구간의 후속 토큰 계산에 쓴다.                   |
 
 `JWT_ISSUER`는 `message-api`, `JWT_AUDIENCE`는 `message-web`, `PORT`는 `3000`이다. Prisma와 API 런타임은 같은 `DATABASE_URL`을 읽는다. `DATABASE_URL`은 `file:` URL이면 어떤 경로든 되고, `dev.db`가 아니면 개발 모드에서 경고만 낸다.
 
 선택 변수(zod 스키마는 `apps/api/src/lib/env.ts`):
 
-| 변수 | 기본값 | 설명 |
-| --- | --- | --- |
-| `CORS_ORIGINS` | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
-| `COOKIE_SECURE` | `true` | HTTPS가 아닌 `localhost` 외 호스트에서는 `false` |
-| `CSP_MODE` | `report-only` | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`) |
-| `HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` max-age(초) |
+| 변수            | 기본값                  | 설명                                                          |
+| --------------- | ----------------------- | ------------------------------------------------------------- |
+| `CORS_ORIGINS`  | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
+| `COOKIE_SECURE` | `true`                  | HTTPS가 아닌 `localhost` 외 호스트에서는 `false`              |
+| `CSP_MODE`      | `report-only`           | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`)           |
+| `HSTS_MAX_AGE`  | `31536000`              | `Strict-Transport-Security` max-age(초)                       |
 
 ### 3. 데이터베이스
 
@@ -84,10 +84,10 @@ corepack pnpm --filter @repo/api db:seed
 
 시드는 데모 계정 둘, 방 `lhci-demo-room`, 시각이 고정된 메시지 30건을 넣는다. 다시 실행해도 같은 데이터를 유지한다.
 
-| 아이디 | 비밀번호 |
-| --- | --- |
+| 아이디       | 비밀번호           |
+| ------------ | ------------------ |
 | `demo-alice` | `Alice-chat-2026!` |
-| `demo-bob` | `Bob-chat-2026!` |
+| `demo-bob`   | `Bob-chat-2026!`   |
 
 이 계정은 로컬 시드 전용이다.
 
@@ -114,26 +114,26 @@ corepack pnpm --filter @repo/api start
 
 ## 자주 쓰는 명령
 
-| 목적 | 명령 |
-| --- | --- |
-| API와 웹을 함께 실행 | `corepack pnpm dev` |
-| 웹과 API를 빌드 | `corepack pnpm build` |
-| 테스트 | `corepack pnpm test` (API 통합 테스트는 `os.tmpdir()` 아래 임시 SQLite를 만들어 쓰고 `dev.db`는 건드리지 않는다) |
+| 목적                  | 명령                                                                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API와 웹을 함께 실행  | `corepack pnpm dev`                                                                                                                                                 |
+| 웹과 API를 빌드       | `corepack pnpm build`                                                                                                                                               |
+| 테스트                | `corepack pnpm test` (API 통합 테스트는 `os.tmpdir()` 아래 임시 SQLite를 만들어 쓰고 `dev.db`는 건드리지 않는다)                                                    |
 | CI 순서대로 전체 검증 | `corepack pnpm run ci` (정적 → 단위 → 기존 통합 → 신규 통합 → 소켓 경합 → E2E). 앞 단계가 실패하면 뒤 단계는 돌지 않고, 끝나면 `dev.db`가 바뀌지 않았는지 확인한다. |
-| E2E만 실행 | `corepack pnpm test:e2e` |
-| 린트 | `corepack pnpm lint` |
-| 포맷 검사 | `corepack pnpm format:check` |
-| 시드만 다시 실행 | `corepack pnpm --filter @repo/api db:seed` |
+| E2E만 실행            | `corepack pnpm test:e2e`                                                                                                                                            |
+| 린트                  | `corepack pnpm lint`                                                                                                                                                |
+| 포맷 검사             | `corepack pnpm format:check`                                                                                                                                        |
+| 시드만 다시 실행      | `corepack pnpm --filter @repo/api db:seed`                                                                                                                          |
 
 ## E2E
 
 `apps/e2e`의 Playwright 시나리오는 임시 SQLite(`os.tmpdir()/moa-e2e-<uuid>`)와 API(3100), 웹 프리뷰(5273)를 직접 띄워 두 브라우저 컨텍스트로 돈다. 개발 중인 `dev.db`와 3000/5173 서버는 건드리지 않는다. 웹은 `CSP_MODE=enforce`로 빌드해 CSP 위반이 실제로 차단되는 상태에서 검증한다. 가입은 실행당 5건(가입 한도)에 맞춰 계정을 나눠 쓴다.
 
-| 환경 변수 | 설명 |
-| --- | --- |
-| `E2E_BROWSER_PATH` | 쓸 Chromium 계열 실행 파일. 없으면 puppeteer 캐시의 Chrome, 시스템 Chrome/Edge 순으로 찾는다. |
-| `E2E_API_PORT`, `E2E_WEB_PORT` | 기본 3100, 5273. 이미 쓰는 포트면 다른 서버를 재사용하지 않고 중단한다. |
-| `E2E_SERVER_LOG` | `1`이면 서버 출력을 stderr로 흘린다. |
+| 환경 변수                      | 설명                                                                                          |
+| ------------------------------ | --------------------------------------------------------------------------------------------- |
+| `E2E_BROWSER_PATH`             | 쓸 Chromium 계열 실행 파일. 없으면 puppeteer 캐시의 Chrome, 시스템 Chrome/Edge 순으로 찾는다. |
+| `E2E_API_PORT`, `E2E_WEB_PORT` | 기본 3100, 5273. 이미 쓰는 포트면 다른 서버를 재사용하지 않고 중단한다.                       |
+| `E2E_SERVER_LOG`               | `1`이면 서버 출력을 stderr로 흘린다.                                                          |
 
 ## 두 브라우저로 확인
 
@@ -143,7 +143,7 @@ Chrome 프로필을 나눠 http://localhost:5173 을 각각 연다. 같은 프�
 2. B에서 `demo-bob`로 로그인하고 그 방의 **참여하기**를 누른다.
 3. B가 메시지를 보낸다. 저장된 메시지가 B의 목록에 보이고, A에도 바로 도착해야 한다.
 4. A를 새로고침한다. 로그인이 유지되고, 방에 다시 연결되며, B의 메시지가 이력에 남아 있어야 한다.
-5. 그 방에 가입하지 않은 계정으로 이력을 요청하면 `403 ROOM_FORBIDDEN`이다. 소켓 `message:send`도 같은 코드로 거절된다. 가입은 `POST /api/rooms/:id/members/me`만 처리한다.
+5. 활성 방에 가입하지 않은 계정으로 이력을 요청하면 `403 ROOM_FORBIDDEN`이다. 소켓 `message:send`도 같은 코드로 거절되며, 존재하지 않거나 삭제된 방으로 보내면 `ROOM_NOT_FOUND`가 반환된다. 가입은 `POST /api/rooms/:id/members/me`만 처리한다.
 6. 로그인한 뒤 `POST /api/auth/refresh`를 한 번 호출하면 새 액세스 토큰과 교체된 refresh 쿠키가 온다. 방금 사용한 refresh 쿠키를 120초 안에 다시 보내면 같은 교체 쿠키와 새 액세스 토큰을 돌려준다(여러 탭·응답 유실 복구). 120초가 지난 뒤 다시 보내면 `401 SESSION_REUSED`이고 그 세션 계열이 폐기되어 교체된 쿠키도 `401`이다.
 7. 로그아웃 응답은 `204`이고, 그 브라우저의 인증 소켓은 닫힌다. 만료되었거나 위조된 Bearer와 소켓 핸드셰이크는 거절된다.
 8. 메시지가 많은 방에서 위로 스크롤하면 과거 이력이 앞에 붙는다. 읽는 중에 새 메시지가 와도 현재 스크롤 위치는 유지된다. 목록은 가장 최신 메시지에서 시작하고, 화면 밖 알림은 새 메시지 한 건만 읽는다.
@@ -171,11 +171,11 @@ Chrome 프로필을 나눠 http://localhost:5173 을 각각 연다. 같은 프�
 
 프로덕션 빌드(`dist/.vite/manifest.json`)에서 측정한 초기 JS gzip 크기는 아래와 같다. 초기 JS 합계는 200KB 미만이다.
 
-| 구간 | gzip |
-| --- | --- |
-| 로그인 경로의 정적 import | 96,654B |
-| 목록 경로 | 100,132B |
-| 채팅 경로의 동적 모듈까지 | 133,961B |
-| 로그인 진입점에서 분리된 Socket.IO 청크 | 12,978B |
+| 구간                                    | gzip     |
+| --------------------------------------- | -------- |
+| 로그인 경로의 정적 import               | 96,654B  |
+| 목록 경로                               | 100,132B |
+| 채팅 경로의 동적 모듈까지               | 133,961B |
+| 로그인 진입점에서 분리된 Socket.IO 청크 | 12,978B  |
 
 웹을 빌드한 뒤 `node scripts/measure-bundle.mjs`로 같은 기준으로 다시 잴 수 있다.

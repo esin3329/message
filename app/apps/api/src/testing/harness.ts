@@ -165,30 +165,19 @@ export async function connectReady(
   throw new Error("socket never became ready");
 }
 
-// Subscribe before connecting so readiness and immediately following broadcasts cannot race
-// the test receiver's listener registration.
 export function connectOnSessionReady(
   url: string,
   user: TestUser,
-  subscribe?: (socket: TestSocket) => void,
 ): Promise<{ socket: TestSocket; ready: SessionReady }> {
   const socket: TestSocket = createSocketClient(url, {
     auth: { token: user.accessToken },
-    autoConnect: false,
     reconnection: false,
     transports: ["websocket"],
+    autoConnect: false,
   });
-  subscribe?.(socket);
   return new Promise((resolve, reject) => {
-    const rejectConnection = (error: Error): void => {
-      socket.disconnect();
-      reject(error);
-    };
-    socket.once("connect_error", rejectConnection);
-    socket.once("session:ready", (ready) => {
-      socket.off("connect_error", rejectConnection);
-      resolve({ socket, ready });
-    });
+    socket.once("session:ready", (ready) => resolve({ socket, ready }));
+    socket.once("connect_error", reject);
     socket.connect();
   });
 }

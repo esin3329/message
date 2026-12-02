@@ -56,9 +56,8 @@ export function markFamilyRevoked(familyId: string): symbol {
   // E1: every socket of the family stops receiving broadcasts from this synchronous moment,
   // the instant the revocation is decided and BEFORE the recording write. The in-memory adapter
   // joins rooms synchronously, so a later emit in the same tick cannot slip past it.
-  getRealtimeServer()
-    ?.in(`session:${familyId}`)
-    .socketsJoin("revoked");
+  // Moving to an asynchronous Redis adapter requires the H1 redesign.
+  getRealtimeServer()?.in(`session:${familyId}`).socketsJoin("revoked");
   pendingMarks.set(owner, familyId);
   const now = Date.now();
   if (now - lastRegistrySweep < 60_000) return owner;
@@ -98,9 +97,7 @@ export function unmarkFamilyRevoked(familyId: string, owner: symbol): void {
   if (!mark.committed && mark.pending <= 0) {
     // No revocation of this family survived after all: let its sockets receive again (E1).
     revokedFamilies.delete(familyId);
-    getRealtimeServer()
-      ?.in(`session:${familyId}`)
-      .socketsLeave("revoked");
+    getRealtimeServer()?.in(`session:${familyId}`).socketsLeave("revoked");
   }
 }
 
