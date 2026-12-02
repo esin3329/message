@@ -3,7 +3,7 @@ import { Server, type Socket } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../lib/db.js";
 import { isFamilyRevoked, verifyAccessToken } from "../lib/session.js";
-import { developmentOrigin } from "../lib/constants.js";
+import { allowedOrigins } from "../lib/constants.js";
 import type {
   ClientToServerEvents,
   InterServerEvents,
@@ -47,7 +47,7 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
     InterServerEvents,
     SocketData
   >(server, {
-    cors: { origin: developmentOrigin, credentials: true },
+    cors: { origin: allowedOrigins, credentials: true },
   });
   io.use(async (socket, next) => {
     try {

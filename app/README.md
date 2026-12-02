@@ -18,7 +18,7 @@
 | `apps/web` | React, Vite | http://localhost:5173 |
 | `apps/api` | Hono, Prisma, SQLite, Socket.IO | http://localhost:3000 |
 
-개발 중에는 두 주소 모두 `localhost`를 쓴다. `127.0.0.1`과 섞으면 쿠키 저장소가 갈라진다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
+개발 중에는 `localhost`를 쓴다. 웹 개발 서버(`dev`, `preview`)가 `/api`와 `/socket.io`를 API로 프록시하므로 브라우저는 http://localhost:5173 한 출처만 본다. 웹을 API와 다른 출처에 배포하려면 빌드 때 `VITE_API_ORIGIN`(예: `https://api.example.com`)을 주고 API의 `CORS_ORIGINS`에 웹 출처를 넣는다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
 
 ## 필요한 것
 
@@ -51,14 +51,24 @@ Copy-Item apps\api\.env.example apps\api\.env
 cp apps/api/.env.example apps/api/.env
 ```
 
-`apps/api/.env`에서 두 값만 맞춘다.
+`apps/api/.env`에서 세 값을 맞춘다.
 
 | 변수 | 설정 |
 | --- | --- |
 | `DATABASE_URL` | `apps/api/dev.db`를 가리키는 절대 `file:` URL. 이 체크아웃은 `file:C:/project/message/app/apps/api/dev.db` |
 | `JWT_SECRET` | 32바이트 이상의 난수. 예제 문구를 그대로 두지 않는다. |
+| `REFRESH_DERIVE_KEY` | 32바이트 이상의 난수. `JWT_SECRET`과 다른 값. refresh 유예 구간의 후속 토큰 계산에 쓴다. |
 
-`JWT_ISSUER`는 `message-api`, `JWT_AUDIENCE`는 `message-web`, `PORT`는 `3000`이다. Prisma와 API 런타임은 같은 `DATABASE_URL`을 읽는다.
+`JWT_ISSUER`는 `message-api`, `JWT_AUDIENCE`는 `message-web`, `PORT`는 `3000`이다. Prisma와 API 런타임은 같은 `DATABASE_URL`을 읽는다. `DATABASE_URL`은 `file:` URL이면 어떤 경로든 되고, `dev.db`가 아니면 개발 모드에서 경고만 낸다.
+
+선택 변수(zod 스키마는 `apps/api/src/lib/env.ts`):
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `CORS_ORIGINS` | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
+| `COOKIE_SECURE` | `true` | HTTPS가 아닌 `localhost` 외 호스트에서는 `false` |
+| `CSP_MODE` | `report-only` | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`) |
+| `HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` max-age(초) |
 
 ### 3. 데이터베이스
 
@@ -104,7 +114,8 @@ corepack pnpm --filter @repo/api start
 | --- | --- |
 | API와 웹을 함께 실행 | `corepack pnpm dev` |
 | 웹과 API를 빌드 | `corepack pnpm build` |
-| 테스트 | `corepack pnpm test` |
+| 테스트 | `corepack pnpm test` (API 통합 테스트는 `os.tmpdir()` 아래 임시 SQLite를 만들어 쓰고 `dev.db`는 건드리지 않는다) |
+| CI 순서대로 전체 검증 | `corepack pnpm run ci` (정적 → 단위 → 기존 통합 → 신규 통합 → 소켓 경합) |
 | 린트 | `corepack pnpm lint` |
 | 포맷 검사 | `corepack pnpm format:check` |
 | 시드만 다시 실행 | `corepack pnpm --filter @repo/api db:seed` |

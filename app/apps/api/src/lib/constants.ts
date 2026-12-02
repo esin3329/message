@@ -1,1 +1,3 @@
-export const developmentOrigin = "http://localhost:5173";
+import { env } from "./env.js";
+
+export const allowedOrigins = env.CORS_ORIGINS;

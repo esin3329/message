@@ -4,5 +4,6 @@ export default defineConfig({
   test: {
     include: ["src/**/*.test.ts"],
     exclude: ["**/dist/**"],
+    globalSetup: ["./vitest.global-setup.ts"],
   },
 });

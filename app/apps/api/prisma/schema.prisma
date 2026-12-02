@@ -25,6 +25,10 @@ model Session {
   expiresAt   DateTime
   usedAt      DateTime?
   revokedAt   DateTime?
+  // A1: successor session created when this token was rotated, and grace-window reuse counters.
+  replacedById String?
+  graceUses   Int       @default(0)
+  graceStreak Int       @default(0)
   createdAt   DateTime  @default(now())
   user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   @@index([userId])
@@ -35,6 +39,8 @@ model Room {
   id        String       @id @default(cuid())
   name      String
   createdAt DateTime     @default(now())
+  // B1: highest per-room message sequence handed out so far.
+  lastSeq   Int          @default(0)
   members   RoomMember[]
   messages  Message[]
 }
@@ -54,8 +60,22 @@ model Message {
   roomId    String
   senderId  String
   text      String
+  // B1: per-room, gap-free order assigned in the save transaction (existing rows backfilled).
+  seq       Int      @default(0)
   createdAt DateTime @default(now())
   room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
   sender    User     @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  @@unique([roomId, seq])
   @@index([roomId, createdAt, id])
+}
+
+// B1: idempotency keys live outside Message so the table can stay unpartitioned. Rows older than
+// seven days are purged.
+model MessageSendKey {
+  senderId  String
+  clientId  String
+  messageId String
+  createdAt DateTime @default(now())
+  @@id([senderId, clientId])
+  @@index([createdAt])
 }

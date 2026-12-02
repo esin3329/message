@@ -1,14 +1,11 @@
-import "dotenv/config";
 import { createHash, randomBytes } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db.js";
+import { env } from "./env.js";
 
-const secret = process.env.JWT_SECRET;
-if (!secret || Buffer.byteLength(secret) < 32)
-  throw new Error("JWT_SECRET must contain at least 32 bytes");
-const key = new TextEncoder().encode(secret);
-export const issuer = process.env.JWT_ISSUER ?? "message-api";
-export const audience = process.env.JWT_AUDIENCE ?? "message-web";
+const key = new TextEncoder().encode(env.JWT_SECRET);
+export const issuer = env.JWT_ISSUER;
+export const audience = env.JWT_AUDIENCE;
 export const accessLifetimeSeconds = 15 * 60;
 export const refreshLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 

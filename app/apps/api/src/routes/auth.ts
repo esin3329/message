@@ -4,6 +4,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
+import { env } from "../lib/env.js";
 import { errorBody } from "../lib/errors.js";
 import { getRealtimeServer } from "../lib/realtime.js";
 import {
@@ -45,7 +46,7 @@ const credentialsValidator = zValidator(
 const cookieOptions = {
   path: "/api/auth",
   httpOnly: true,
-  secure: true,
+  secure: env.COOKIE_SECURE,
   sameSite: "Strict" as const,
   maxAge: 7 * 24 * 60 * 60,
 };
@@ -135,7 +136,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
       deleteCookie(c, refreshCookie, {
         path: "/api/auth",
         httpOnly: true,
-        secure: true,
+        secure: env.COOKIE_SECURE,
         sameSite: "Strict",
       });
       return c.json(
@@ -153,7 +154,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
     deleteCookie(c, refreshCookie, {
       path: "/api/auth",
       httpOnly: true,
-      secure: true,
+      secure: env.COOKIE_SECURE,
       sameSite: "Strict",
     });
     return c.body(null, 204);

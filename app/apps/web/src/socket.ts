@@ -4,9 +4,8 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from "@repo/api/socket-types";
+import { apiOrigin } from "./apiOrigin";
 import { markSocketActive } from "./socketLifecycle";
-
-const apiOrigin = "http://localhost:3000";
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
 let socket: AppSocket | null = null;

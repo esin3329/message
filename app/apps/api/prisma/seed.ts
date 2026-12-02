@@ -1,4 +1,3 @@
-import "dotenv/config";
 import { prisma } from "../src/lib/db.js";
 import { hashPassword } from "../src/lib/password.js";
 
@@ -27,6 +26,7 @@ const room = await prisma.room.upsert({
   create: {
     id: "lhci-demo-room",
     name: "Lighthouse demo room",
+    lastSeq: 30,
     members: { create: [{ userId: alice.id }, { userId: bob.id }] },
   },
 });
@@ -42,6 +42,7 @@ for (const index of Array.from({ length: 30 }, (_, offset) => offset)) {
     id: `lhci-demo-message-${String(index + 1).padStart(2, "0")}`,
     roomId: room.id,
     senderId: index % 2 === 0 ? alice.id : bob.id,
+    seq: index + 1,
     text: `Lighthouse benchmark message ${index + 1}: sample conversation used for stable mobile audits.`,
     createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
   };

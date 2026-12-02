@@ -4,14 +4,14 @@ import { cors } from "hono/cors";
 import { secureHeaders } from "hono/secure-headers";
 import { errorBody, ApiError } from "./lib/errors.js";
 import auth from "./routes/auth.js";
-import { developmentOrigin } from "./lib/constants.js";
+import { allowedOrigins } from "./lib/constants.js";
 import rooms from "./routes/rooms.js";
 
 const routes = new Hono()
   .use(
     "*",
     cors({
-      origin: developmentOrigin,
+      origin: allowedOrigins,
       credentials: true,
       allowHeaders: ["Content-Type", "Authorization"],
     }),
