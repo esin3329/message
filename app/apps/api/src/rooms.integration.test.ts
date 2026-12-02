@@ -453,7 +453,9 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
     expect(await requestHeads(aliceSocket)).toMatchObject({
       rooms: expect.not.arrayContaining([expect.objectContaining({ roomId })]),
     });
-    expect(await sendMessage(aliceSocket, message)).toHaveProperty("error");
+    expect(await sendMessage(aliceSocket, message)).toMatchObject({
+      error: { code: "ROOM_NOT_FOUND" },
+    });
     for (const clientId of [message.clientId, randomUUID()])
       await expect(
         saveMessage(
@@ -650,7 +652,7 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
           roomId,
           text: "after delete",
         });
-        expect(sent).toHaveProperty("error");
+        expect(sent).toMatchObject({ error: { code: "ROOM_NOT_FOUND" } });
         await requestHeads(bobSocket);
         expect(bobMessages).toEqual([]);
       } finally {
