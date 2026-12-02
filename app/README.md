@@ -117,10 +117,21 @@ corepack pnpm --filter @repo/api start
 | API와 웹을 함께 실행 | `corepack pnpm dev` |
 | 웹과 API를 빌드 | `corepack pnpm build` |
 | 테스트 | `corepack pnpm test` (API 통합 테스트는 `os.tmpdir()` 아래 임시 SQLite를 만들어 쓰고 `dev.db`는 건드리지 않는다) |
-| CI 순서대로 전체 검증 | `corepack pnpm run ci` (정적 → 단위 → 기존 통합 → 신규 통합 → 소켓 경합) |
+| CI 순서대로 전체 검증 | `corepack pnpm run ci` (정적 → 단위 → 기존 통합 → 신규 통합 → 소켓 경합 → E2E). 앞 단계가 실패하면 뒤 단계는 돌지 않고, 끝나면 `dev.db`가 바뀌지 않았는지 확인한다. |
+| E2E만 실행 | `corepack pnpm test:e2e` |
 | 린트 | `corepack pnpm lint` |
 | 포맷 검사 | `corepack pnpm format:check` |
 | 시드만 다시 실행 | `corepack pnpm --filter @repo/api db:seed` |
+
+## E2E
+
+`apps/e2e`의 Playwright 시나리오는 임시 SQLite(`os.tmpdir()/moa-e2e-<uuid>`)와 API(3100), 웹 프리뷰(5273)를 직접 띄워 두 브라우저 컨텍스트로 돈다. 개발 중인 `dev.db`와 3000/5173 서버는 건드리지 않는다. 웹은 `CSP_MODE=enforce`로 빌드해 CSP 위반이 실제로 차단되는 상태에서 검증한다. 가입은 실행당 5건(가입 한도)에 맞춰 계정을 나눠 쓴다.
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `E2E_BROWSER_PATH` | 쓸 Chromium 계열 실행 파일. 없으면 puppeteer 캐시의 Chrome, 시스템 Chrome/Edge 순으로 찾는다. |
+| `E2E_API_PORT`, `E2E_WEB_PORT` | 기본 3100, 5273. 이미 쓰는 포트면 다른 서버를 재사용하지 않고 중단한다. |
+| `E2E_SERVER_LOG` | `1`이면 서버 출력을 stderr로 흘린다. |
 
 ## 두 브라우저로 확인
 
