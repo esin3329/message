@@ -13,6 +13,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `POST /api/rooms`                                                          | `{ name }`; Bearer                  | `201 room`; creator joins atomically                                                                                                    |
 | `POST /api/rooms/:id/members/me`                                           | Bearer                              | idempotent self-join, `201 { roomId, userId }`                                                                                          |
 | `GET /api/rooms/:id/messages?cursor=<id>`                                  | Bearer                              | joined users only; 30 newest-first messages and `nextCursor` (messages carry `seq`)                                                     |
+| `POST /api/csp-report`                                                     | `application/csp-report` 또는 `application/reports+json`, 16KB 이하 | `204`; 인증 없음; 위반 지시어·차단 URI·문서 URI만 로그. 주소별 분당 60건                             |
 | `GET /api/rooms/:id/messages?afterSeq=<n>\|beforeSeq=<n>\|limit=<n>`      | Bearer                              | joined users only; sequence window `{ messages (seq ascending), hasMore }`, see below                                                   |
 
 ## 인증 토큰
@@ -33,6 +34,9 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `INVALID_CREDENTIALS`   | 401                          | 로그인 실패                                                       | 입력 수정                                                           |
 | `INVALID_SESSION`       | 401(refresh), 소켓 ack       | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료          | **인증 거부**: 세션 종료, `/login?reason=expired`                   |
 | `SESSION_REUSED`        | 401(refresh)                 | 유예 밖 재사용, 두 단계 이전 토큰, 유예 상한 초과, 폐기된 계열    | **인증 거부**: 세션 종료, `/login?reason=expired`                   |
+| `CLIENT_ID_CONFLICT`    | 소켓 ack                     | 같은 `clientId`가 이미 다른 방·다른 내용으로 저장되어 있음       | 자동 재시도 없이 실패로 두고, 새 `clientId`로 다시 보내기         |
+| `PAYLOAD_TOO_LARGE`     | 413                          | `/api/csp-report` 본문이 16KB 초과                                | -                                                                   |
+| `UNSUPPORTED_MEDIA_TYPE` | 415                         | `/api/csp-report`의 지원하지 않는 Content-Type                    | -                                                                   |
 | `ROOM_NOT_FOUND`        | 404                          | 없는 방                                                           | 목록으로                                                            |
 | `ROOM_FORBIDDEN`        | 403, 소켓 ack                | 방 참여자가 아님                                                  | 참여 안내                                                           |
 | `USERNAME_TAKEN`        | 409                          | 사용 중인 사용자명                                                | 입력 수정                                                           |
@@ -79,7 +83,7 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 
 `ChatMessage`: `{ id, roomId, senderId, text, seq, createdAt, sender: { id, username }, clientId? }`. `clientId`는 `message:send` ack와 `message:new`에만 실린다.
 
-**멱등 전송.** `clientId`(UUID, 아니면 `INVALID_INPUT`)가 있으면 같은 `(senderId, clientId)`를 7일 동안 같은 메시지 행으로 수렴시킨다. 두 번째 전송은 새 행을 만들지 않고 기존 행으로 ack하며 그 행을 **다시 브로드캐스트**한다. `clientId`가 없는 전송도 허용한다(하위 호환). 브로드캐스트에서 예외가 나도 ack는 보내고 서버 로그에 남긴다.
+**멱등 전송.** `clientId`(UUID, 아니면 `INVALID_INPUT`)가 있으면 같은 `(senderId, clientId)`를 7일 동안 같은 메시지 행으로 수렴시킨다. 같은 요청(같은 방, 같은 내용)의 두 번째 전송은 새 행을 만들지 않고 기존 행으로 ack하며 그 행을 **저장된 방**으로 다시 브로드캐스트한다. 같은 `clientId`를 다른 방이나 다른 내용으로 보내면 저장·브로드캐스트·`lastSeq` 증가 없이 ack `CLIENT_ID_CONFLICT`다. `clientId`가 없는 전송도 허용한다(하위 호환). 브로드캐스트에서 예외가 나도 ack는 보내고 서버 로그에 남긴다.
 
 **수신 누락 복구.** 클라이언트는 방마다 마지막 `seq`를 기억한다. `message:new`의 `seq`가 기대값보다 크면 `GET …/messages?afterSeq=<마지막 seq>`로 빈 구간을 채운다. 뒤따르는 메시지가 없어도 연결되어 있고 문서가 보이는 동안 30초마다 `sync:heads`를 보내 `lastSeq`가 로컬보다 크면 같은 조회로 채운다. 숨겨진 동안은 보내지 않고, 다시 보이는 순간·연결·재연결 때 1회 보낸다.
 
@@ -87,4 +91,4 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 
 ## 응답 헤더
 
-모든 API 응답(성공·오류)에 `Strict-Transport-Security: max-age=<HSTS_MAX_AGE>`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: cross-origin`, `X-Frame-Options: DENY`, CSP(`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)가 붙는다. `CSP_MODE=report-only`(기본)에서는 `Content-Security-Policy: frame-ancestors 'none'`(브라우저가 Report-Only의 `frame-ancestors`를 무시하므로 별도 강제)과 `Content-Security-Policy-Report-Only`(나머지 지시어)를 보내고, `enforce`에서는 `Content-Security-Policy` 하나로 합친다. 웹 문서의 헤더는 웹 빌드가 `dist/_headers`와 `dist/security-headers.json`으로 만든다(README 참고).
+모든 API 응답(성공·오류)에 `Reporting-Endpoints: csp-endpoint="/api/csp-report"`와 함께 `Strict-Transport-Security: max-age=<HSTS_MAX_AGE>`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: cross-origin`, `X-Frame-Options: DENY`, CSP(`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; report-uri /api/csp-report; report-to csp-endpoint`)가 붙는다. `CSP_MODE=report-only`(기본)에서는 `Content-Security-Policy: frame-ancestors 'none'`(브라우저가 Report-Only의 `frame-ancestors`를 무시하므로 별도 강제)과 `Content-Security-Policy-Report-Only`(나머지 지시어)를 보내고, `enforce`에서는 `Content-Security-Policy` 하나로 합친다. 웹 문서의 헤더는 웹 빌드가 `dist/_headers`와 `dist/security-headers.json`으로 만든다(README 참고).

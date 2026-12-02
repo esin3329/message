@@ -153,6 +153,8 @@ Chrome 프로필을 나눠 http://localhost:5173 을 각각 연다. 같은 프�
 
 - 웹 빌드는 `dist/_headers`(Netlify·Cloudflare Pages 형식)와 `dist/security-headers.json`(프레임워크 중립)에 보안 헤더를 쓴다. 정적 호스트가 이 헤더를 응답에 붙여야 한다. `vite preview`는 같은 헤더를 직접 응답하고 `vite dev`에는 CSP가 없다.
 - CSP는 `CSP_MODE=report-only`(기본)로 먼저 배포해 위반이 없는지 7일 확인한 뒤 `CSP_MODE=enforce`로 **웹을 다시 빌드**하고 API도 같은 값으로 재배포한다. 정책의 해시는 `index.html`에서 계산하므로 `index.html`(테마 스크립트)을 고치면 반드시 다시 빌드한다. 웹 빌드는 `CSP_MODE`, `HSTS_MAX_AGE`, `VITE_API_ORIGIN`을 읽는다.
+- 웹 문서 정책의 `connect-src`는 같은 출처 배포에서 `'self'`만 둔다(CSP3는 같은 호스트의 ws/wss를 포함; 이를 구현하지 않은 구형 브라우저에서는 `VITE_API_ORIGIN`으로 명시 출처 배포). 엔트리 로더는 `#root` 뒤 `</body>` 직전에 삽입된다.
+- CSP 위반은 `POST /api/csp-report`가 받아 API stdout에 `{"event":"csp-violation",…}` 한 줄로 남긴다. Report-Only 7일 동안 `disposition:"report"` 줄 중 앱 자체 리소스(확장 프로그램 제외)가 0건인지 센 뒤 `CSP_MODE=enforce`로 웹을 다시 빌드하고 API를 재시작한다.
 - `/embed/*`는 외부 사이트 임베드용으로 예약만 해 두었고 지금은 메인 앱과 같이 `frame-ancestors 'none'`이다.
 - 서버 상태(refresh 폐기 레지스트리, 레이트 리밋 저장소, Socket.IO 방, 메시지 멱등 키 정리 타이머)는 프로세스 메모리에 있으므로 인스턴스는 한 개만 띄운다.
 - 리버스 프록시 뒤에서는 주소별 제한(가입, 로그인)이 프록시 주소 단위로 집계된다.
