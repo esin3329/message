@@ -9,9 +9,10 @@ import LoginPage from "./LoginPage";
 import RoomListPage from "./RoomListPage";
 import RoomPage from "./RoomPage";
 
-const { login, roomsGet, messagesGet } = vi.hoisted(() => ({
+const { login, roomsGet, roomGet, messagesGet } = vi.hoisted(() => ({
   login: vi.fn(),
   roomsGet: vi.fn(),
+  roomGet: vi.fn(),
   messagesGet: vi.fn(),
 }));
 
@@ -28,7 +29,14 @@ vi.mock("../api", () => ({
     api: {
       rooms: Object.assign(
         { $get: roomsGet },
-        { ":id": { messages: { $get: messagesGet } } },
+        {
+          ":id": {
+            $get: roomGet,
+            read: { $put: vi.fn().mockResolvedValue({ ok: true }) },
+            messages: { $get: messagesGet },
+            members: { me: { $delete: vi.fn() } },
+          },
+        },
       ),
     },
   },
@@ -38,17 +46,22 @@ vi.mock("../socket", () => ({
   onNewMessage: () => () => {},
   onSocketConnect: () => () => {},
   onRoomHeads: () => () => {},
+  onSessionReady: () => () => {},
+  onRoomUpdated: () => () => {},
+  onRoomDeleted: () => () => {},
+  onMemberChanged: () => () => {},
 }));
 
-const rooms = [
-  {
-    id: "room-1",
-    name: "잡담방",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    isMember: true,
-    _count: { members: 3 },
-  },
-];
+const roomDetail = {
+  id: "room-1",
+  name: "잡담방",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  memberCount: 3,
+  isMember: true,
+  role: "member",
+  lastRead: null,
+};
+const rooms = { rooms: [roomDetail], nextCursor: null };
 
 function renderApp(path: string): void {
   const queryClient = new QueryClient({
@@ -75,6 +88,7 @@ describe("화면별 제목과 포커스", () => {
     document.title = "모아 — 메시징";
     login.mockResolvedValue(undefined);
     roomsGet.mockResolvedValue({ ok: true, json: async () => rooms });
+    roomGet.mockResolvedValue({ ok: true, json: async () => roomDetail });
     messagesGet.mockResolvedValue({
       ok: true,
       json: async () => ({ messages: [], nextCursor: null }),
@@ -117,6 +131,7 @@ describe("화면별 제목과 포커스", () => {
     await screen.findByRole("heading", { level: 1 });
     cleanup();
 
+    roomGet.mockResolvedValue({ ok: false, status: 404 });
     renderApp("/rooms/missing");
     const heading = await screen.findByRole("heading", {
       level: 1,
@@ -127,7 +142,7 @@ describe("화면별 제목과 포커스", () => {
   });
 
   it("방 정보를 불러오는 동안에는 '불러오는 중' 제목이다", () => {
-    roomsGet.mockReturnValue(new Promise(() => {}));
+    roomGet.mockReturnValue(new Promise(() => {}));
     renderApp("/rooms/room-1");
     expect(document.title).toBe("불러오는 중 — 모아");
   });

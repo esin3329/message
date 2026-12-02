@@ -574,6 +574,71 @@ p {
   font-size: 0.75rem;
   text-align: center;
 }
+/* B2: where the reconnect backfill stopped; scrolling here loads the next window. */
+.sync-boundary {
+  padding: 0.6rem;
+  border: 1px dashed var(--color-border);
+  margin: 0.5rem 0.25rem;
+  border-radius: 0.75rem;
+  color: var(--color-fg-muted);
+  font-size: 0.75rem;
+  text-align: center;
+}
+/* C4: the first row past this visit's read position. */
+.unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  color: var(--color-accent, var(--color-fg-muted));
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.unread-divider::before,
+.unread-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--color-border);
+}
+.room-actions {
+  display: flex;
+  gap: 0.25rem;
+}
+.rename-form {
+  display: flex;
+  gap: 0.25rem;
+}
+.rename-form input {
+  width: 12rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: 0.5rem;
+  background: var(--color-surface);
+  color: var(--color-fg);
+}
+.load-more {
+  display: grid;
+  place-items: center;
+  padding: 0.5rem;
+}
+.room-preview {
+  display: block;
+  overflow: hidden;
+  max-width: 32rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.unread-badge {
+  display: inline-grid;
+  min-width: 1.4rem;
+  place-items: center;
+  padding: 0.1rem 0.35rem;
+  border-radius: 999px;
+  background: var(--color-accent, var(--color-fg));
+  color: var(--color-surface);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
 .chat-composer {
   position: relative;
   display: flex;

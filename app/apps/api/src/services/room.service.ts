@@ -10,8 +10,9 @@ export type RoomListItem = {
   // C2: denormalized member count; no per-room aggregate query.
   memberCount: number;
   isMember: boolean;
-  // C3: the caller's role in the room, null when not a member.
-  role: RoomRole | null;
+  // C3: the caller's role in the room, null when not a member. Inlined (not the RoomRole
+  // alias) so the route's emitted client types stay structural and portable.
+  role: "owner" | "member" | null;
   lastMessageAt: Date | null;
   // C4: only for the caller's own rooms (mine): messages that arrived after lastRead, capped.
   unreadCount: number | null;
@@ -36,7 +37,10 @@ export type RoomDetail = {
   createdAt: Date;
   memberCount: number;
   isMember: boolean;
-  role: RoomRole | null;
+  // Inlined union like RoomListItem.role, so the emitted client types stay structural.
+  role: "owner" | "member" | null;
+  // C4: the caller's read position, for the unread divider and the first scroll target.
+  lastRead: { messageId: string; seq: number } | null;
 };
 export type CreatedRoom = { id: string; name: string; createdAt: Date };
 export type JoinResult = {
@@ -213,7 +217,10 @@ export async function getRoomDetail(
       name: true,
       createdAt: true,
       memberCount: true,
-      members: { where: { userId }, select: { role: true } },
+      members: {
+        where: { userId },
+        select: { role: true, lastReadMessageId: true, lastReadSeq: true },
+      },
     },
   });
   if (!room)
@@ -230,6 +237,10 @@ export async function getRoomDetail(
         ? "owner"
         : "member"
       : null,
+    lastRead:
+      membership?.lastReadMessageId && membership.lastReadSeq !== null
+        ? { messageId: membership.lastReadMessageId, seq: membership.lastReadSeq }
+        : null,
   };
 }
 

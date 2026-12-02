@@ -19,6 +19,7 @@ import { AuthProvider, useAuth } from "./AuthContext";
 vi.mock("../socket", () => ({
   connectSocket: vi.fn(),
   disconnectSocket: vi.fn(),
+  refreshSocketAuth: vi.fn(),
   getSocket: vi.fn(() => null),
 }));
 

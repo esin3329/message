@@ -82,12 +82,13 @@ export function AuthProvider({
       switch (event.type) {
         case "session": {
           // A rotated token (own timer, 401 recovery, or another tab) re-authenticates the
-          // persistent socket; subscriptions stay intact.
+          // persistent socket in place; subscriptions and rooms stay intact (B3).
           if (!activeUserId.current) return;
           const captured = generation.current;
-          void import("../socket").then(({ connectSocket }) => {
-            if (captured === generation.current && activeUserId.current)
-              connectSocket(event.session.accessToken);
+          void import("../socket").then(({ connectSocket, refreshSocketAuth }) => {
+            if (captured !== generation.current || !activeUserId.current) return;
+            if (hasActiveSocket()) refreshSocketAuth(event.session.accessToken);
+            else connectSocket(event.session.accessToken);
           });
           return;
         }
