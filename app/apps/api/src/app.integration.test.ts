@@ -140,14 +140,15 @@ describe("SQLite-backed authentication and room access", () => {
       headers: { Authorization: `Bearer ${bob.accessToken}` },
     });
     expect(allowed.status).toBe(200);
-    const roomsResponse = await app.request("/api/rooms", {
+    const roomsResponse = await app.request("/api/rooms?mine=true", {
       headers: { Authorization: `Bearer ${bob.accessToken}` },
     });
-    const listed = (await roomsResponse.json()) as Array<{
-      id: string;
-      isMember: boolean;
-    }>;
-    expect(listed.find((item) => item.id === room.id)?.isMember).toBe(true);
+    const listed = (await roomsResponse.json()) as {
+      rooms: Array<{ id: string; isMember: boolean }>;
+    };
+    expect(listed.rooms.find((item) => item.id === room.id)?.isMember).toBe(
+      true,
+    );
     expect(
       await prisma.roomMember.count({
         where: { roomId: room.id, userId: bob.user.id },

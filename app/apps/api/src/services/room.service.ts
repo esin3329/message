@@ -2,15 +2,59 @@ import { prisma } from "../lib/db.js";
 import { Prisma } from "../generated/prisma/client.js";
 import { ApiError } from "../lib/errors.js";
 
-export type RoomSummary = {
+export type RoomRole = "owner" | "member";
+export type RoomListItem = {
   id: string;
   name: string;
   createdAt: Date;
+  // C2: denormalized member count; no per-room aggregate query.
+  memberCount: number;
   isMember: boolean;
-  _count: { members: number };
+  // C3: the caller's role in the room, null when not a member.
+  role: RoomRole | null;
+  lastMessageAt: Date | null;
+  // C4: only for the caller's own rooms (mine): messages that arrived after lastRead, capped.
+  unreadCount: number | null;
+  // C4: preview of the newest message (first 80 characters).
+  lastMessage: {
+    text: string;
+    sender: string;
+    createdAt: Date;
+  } | null;
+};
+export type RoomListQuery = {
+  cursor?: string;
+  limit: number;
+  sort: "active" | "new";
+  q?: string;
+  mine?: boolean;
+};
+export type RoomPage = { rooms: RoomListItem[]; nextCursor: string | null };
+export type RoomDetail = {
+  id: string;
+  name: string;
+  createdAt: Date;
+  memberCount: number;
+  isMember: boolean;
+  role: RoomRole | null;
 };
 export type CreatedRoom = { id: string; name: string; createdAt: Date };
-export type JoinResult = { roomId: string; userId: string };
+export type JoinResult = {
+  roomId: string;
+  userId: string;
+  // True when this call actually added the caller; false for an idempotent re-join, so the
+  // route emits member:joined only once (C3).
+  joined: boolean;
+  // The denormalized count after the join, for the member:joined notice.
+  memberCount: number;
+};
+export type LeaveResult = {
+  roomId: string;
+  userId: string;
+  memberCount: number;
+};
+export type RenamedRoom = { id: string; name: string };
+export type ReadMark = { lastReadMessageId: string | null };
 export type RoomMessage = Prisma.MessageGetPayload<{
   include: { sender: { select: { id: true; username: true } } };
 }>;
@@ -27,22 +71,166 @@ const senderInclude = {
 } as const;
 // Idempotency keys older than this are purged; a client retries within minutes, never days.
 export const sendKeyRetentionMs = 7 * 24 * 60 * 60 * 1000;
+// C4: the unread badge stops counting here.
+export const unreadCountCap = 99;
+// C4: preview length of the newest message.
+export const lastMessagePreviewLength = 80;
 
-export async function listRooms(userId: string): Promise<RoomSummary[]> {
-  const rooms = await prisma.room.findMany({
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+// C2: keyset cursor over (sort column, id). Opaque to the client, plain to read in logs.
+type RoomCursor = { value: string; id: string };
+function encodeCursor(cursor: RoomCursor): string {
+  return `${cursor.value}|${cursor.id}`;
+}
+function decodeCursor(cursor: string): RoomCursor {
+  const separator = cursor.lastIndexOf("|");
+  if (separator <= 0) throw invalidCursor();
+  return { value: cursor.slice(0, separator), id: cursor.slice(separator + 1) };
+}
+function invalidCursor(): ApiError {
+  return new ApiError(400, "INVALID_CURSOR", "목록 커서가 올바르지 않습니다");
+}
+function parseCursorValue(anchor: { value: string }): Date {
+  const value = new Date(anchor.value);
+  if (Number.isNaN(value.getTime())) throw invalidCursor();
+  return value;
+}
+
+export async function listRooms(
+  userId: string,
+  { cursor, limit, sort, q, mine }: RoomListQuery,
+): Promise<RoomPage> {
+  const anchor = cursor ? decodeCursor(cursor) : null;
+  const anchorValue = anchor ? parseCursorValue(anchor) : null;
+  // "active" orders by the denormalized last message time (creation counts as the first
+  // activity, so the column is always set by createRoom); "new" by creation.
+  const orderColumn = sort === "new" ? "createdAt" : "lastMessageAt";
+  const where: Prisma.RoomWhereInput = {
+    deletedAt: null,
+    ...(q ? { name: { contains: q } } : {}),
+    ...(mine ? { members: { some: { userId } } } : {}),
+    ...(anchor && anchorValue
+      ? {
+          OR: [
+            { [orderColumn]: { lt: anchorValue } },
+            { [orderColumn]: anchorValue, id: { lt: anchor.id } },
+          ],
+        }
+      : {}),
+  };
+  const fetched = await prisma.room.findMany({
+    where,
+    orderBy: [{ [orderColumn]: "desc" }, { id: "desc" }],
+    take: limit + 1,
     select: {
       id: true,
       name: true,
       createdAt: true,
-      _count: { select: { members: true } },
-      members: { where: { userId }, select: { userId: true } },
+      lastMessageAt: true,
+      lastSeq: true,
+      memberCount: true,
+      members: { where: { userId }, select: { role: true, lastReadSeq: true } },
     },
   });
-  return rooms.map(({ members, ...room }) => ({
-    ...room,
-    isMember: members.length > 0,
-  }));
+  const hasMore = fetched.length > limit;
+  const page = fetched.slice(0, limit);
+  // C4: the newest message of each room on the page, in one query — the newest row always has
+  // seq == Room.lastSeq because per-room sequences are gap-free and rows are never deleted.
+  const latestMessages =
+    mine && page.length
+      ? await prisma.message.findMany({
+          where: {
+            OR: page
+              .filter((room) => room.lastSeq > 0)
+              .map((room) => ({ roomId: room.id, seq: room.lastSeq })),
+          },
+          select: {
+            roomId: true,
+            text: true,
+            createdAt: true,
+            sender: { select: { username: true } },
+          },
+        })
+      : [];
+  const latestByRoom = new Map(latestMessages.map((m) => [m.roomId, m]));
+  const rooms: RoomListItem[] = page.map((room) => {
+    const membership = room.members[0];
+    const latest = latestByRoom.get(room.id);
+    return {
+      id: room.id,
+      name: room.name,
+      createdAt: room.createdAt,
+      memberCount: room.memberCount,
+      isMember: Boolean(membership),
+      role: membership
+        ? membership.role === "owner"
+          ? "owner"
+          : "member"
+        : null,
+      lastMessageAt: room.lastMessageAt,
+      // Seqs are gap-free from 1 to lastSeq, so this is exactly the count of messages above
+      // the read position, without a per-room count query.
+      unreadCount: membership
+        ? Math.min(room.lastSeq - (membership.lastReadSeq ?? 0), unreadCountCap)
+        : null,
+      lastMessage: latest
+        ? {
+            text: latest.text.slice(0, lastMessagePreviewLength),
+            sender: latest.sender.username,
+            createdAt: latest.createdAt,
+          }
+        : null,
+    };
+  });
+  const last = page.at(-1);
+  return {
+    rooms,
+    nextCursor:
+      hasMore && last ? encodeCursor(nextCursorValue(last, sort)) : null,
+  };
+}
+
+function nextCursorValue(
+  room: { createdAt: Date; lastMessageAt: Date | null; id: string },
+  sort: "active" | "new",
+): RoomCursor {
+  return {
+    value:
+      (sort === "new" ? room.createdAt : (room.lastMessageAt ?? room.createdAt))
+        .toISOString(),
+    id: room.id,
+  };
+}
+
+// C1: the room screen reads one room, not the whole list.
+export async function getRoomDetail(
+  userId: string,
+  roomId: string,
+): Promise<RoomDetail> {
+  const room = await prisma.room.findFirst({
+    where: { id: roomId, deletedAt: null },
+    select: {
+      id: true,
+      name: true,
+      createdAt: true,
+      memberCount: true,
+      members: { where: { userId }, select: { role: true } },
+    },
+  });
+  if (!room)
+    throw new ApiError(404, "ROOM_NOT_FOUND", "대화방을 찾을 수 없습니다");
+  const membership = room.members[0];
+  return {
+    id: room.id,
+    name: room.name,
+    createdAt: room.createdAt,
+    memberCount: room.memberCount,
+    isMember: Boolean(membership),
+    role: membership
+      ? membership.role === "owner"
+        ? "owner"
+        : "member"
+      : null,
+  };
 }
 
 export async function createRoom(
@@ -50,7 +238,14 @@ export async function createRoom(
   name: string,
 ): Promise<CreatedRoom> {
   return prisma.room.create({
-    data: { name, members: { create: { userId } } },
+    data: {
+      name,
+      // C3: the creator owns the room; C2: creation is the first activity.
+      createdById: userId,
+      lastMessageAt: new Date(),
+      memberCount: 1,
+      members: { create: { userId, role: "owner" } },
+    },
     select: { id: true, name: true, createdAt: true },
   });
 }
@@ -59,27 +254,178 @@ export async function joinRoom(
   userId: string,
   roomId: string,
 ): Promise<JoinResult> {
-  const room = await prisma.room.findUnique({
-    where: { id: roomId },
+  const room = await prisma.room.findFirst({
+    where: { id: roomId, deletedAt: null },
     select: { id: true },
   });
   if (!room)
     throw new ApiError(404, "ROOM_NOT_FOUND", "대화방을 찾을 수 없습니다");
-  await prisma.roomMember.upsert({
-    where: { roomId_userId: { roomId, userId } },
-    create: { roomId, userId },
-    update: {},
+  try {
+    // The member row and the denormalized count move together; a concurrent join that loses
+    // the unique race rolls back its own increment.
+    const memberCount = await prisma.$transaction(async (tx) => {
+      await tx.roomMember.create({ data: { roomId, userId } });
+      const counted = await tx.room.update({
+        where: { id: roomId },
+        data: { memberCount: { increment: 1 } },
+        select: { memberCount: true },
+      });
+      return counted.memberCount;
+    });
+    return { roomId, userId, joined: true, memberCount };
+  } catch (error) {
+    if (!isUniqueConflict(error)) throw error;
+  }
+  const existing = await prisma.room.findUnique({
+    where: { id: roomId },
+    select: { memberCount: true },
   });
-  return { roomId, userId };
+  return {
+    roomId,
+    userId,
+    joined: false,
+    memberCount: existing?.memberCount ?? 0,
+  };
 }
 
-async function assertRoomMember(userId: string, roomId: string): Promise<void> {
+// C3: the caller leaves the room. An owner who is not the last member hands ownership to the
+// oldest remaining member; an owner who is last leaves the room ownerless (nobody may rename
+// or delete it from then on, but everyone keeps chatting).
+export async function leaveRoom(
+  userId: string,
+  roomId: string,
+): Promise<LeaveResult> {
   const membership = await prisma.roomMember.findUnique({
     where: { roomId_userId: { roomId, userId } },
   });
-  if (membership) return;
-  const room = await prisma.room.findUnique({
-    where: { id: roomId },
+  if (!membership) {
+    const room = await prisma.room.findFirst({
+      where: { id: roomId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!room)
+      throw new ApiError(404, "ROOM_NOT_FOUND", "대화방을 찾을 수 없습니다");
+    throw new ApiError(
+      403,
+      "ROOM_FORBIDDEN",
+      "대화방 참여자만 나갈 수 있습니다",
+    );
+  }
+  return prisma.$transaction(async (tx) => {
+    await tx.roomMember.delete({ where: { roomId_userId: { roomId, userId } } });
+    const room = await tx.room.update({
+      where: { id: roomId },
+      data: { memberCount: { decrement: 1 } },
+      select: { memberCount: true, createdById: true },
+    });
+    if (room.createdById === userId) {
+      const heir = await tx.roomMember.findFirst({
+        where: { roomId },
+        orderBy: [{ joinedAt: "asc" }, { userId: "asc" }],
+        select: { userId: true },
+      });
+      await tx.room.update({
+        where: { id: roomId },
+        data: { createdById: heir?.userId ?? null },
+      });
+      if (heir)
+        await tx.roomMember.update({
+          where: { roomId_userId: { roomId, userId: heir.userId } },
+          data: { role: "owner" },
+        });
+    }
+    return { roomId, userId, memberCount: Math.max(0, room.memberCount) };
+  });
+}
+
+// C3: owner-only rename.
+export async function renameRoom(
+  userId: string,
+  roomId: string,
+  name: string,
+): Promise<RenamedRoom> {
+  const room = await prisma.room.findFirst({
+    where: { id: roomId, deletedAt: null },
+    select: { createdById: true },
+  });
+  if (!room)
+    throw new ApiError(404, "ROOM_NOT_FOUND", "대화방을 찾을 수 없습니다");
+  if (room.createdById !== userId)
+    throw new ApiError(
+      403,
+      "ROOM_FORBIDDEN",
+      "방 소유자만 이름을 바꿀 수 있습니다",
+    );
+  await prisma.room.update({ where: { id: roomId }, data: { name } });
+  return { id: roomId, name };
+}
+
+// C3: owner-only soft delete. The rows stay (history is kept); every room read filters
+// deletedAt, and the memberships are removed so heads, lists, and sockets forget the room.
+export async function deleteRoom(userId: string, roomId: string): Promise<void> {
+  const room = await prisma.room.findFirst({
+    where: { id: roomId, deletedAt: null },
+    select: { createdById: true },
+  });
+  if (!room)
+    throw new ApiError(404, "ROOM_NOT_FOUND", "대화방을 찾을 수 없습니다");
+  if (room.createdById !== userId)
+    throw new ApiError(403, "ROOM_FORBIDDEN", "방 소유자만 삭제할 수 있습니다");
+  await prisma.$transaction(async (tx) => {
+    await tx.room.update({
+      where: { id: roomId },
+      data: { deletedAt: new Date() },
+    });
+    await tx.roomMember.deleteMany({ where: { roomId } });
+  });
+}
+
+// C4: advances the caller's read position. Only a forward move is stored; a stale messageId is
+// answered with the current position instead of moving it back.
+export async function markRoomRead(
+  userId: string,
+  roomId: string,
+  messageId: string,
+): Promise<ReadMark> {
+  await assertRoomMember(userId, roomId);
+  const message = await prisma.message.findUnique({
+    where: { id: messageId },
+    select: { roomId: true, seq: true },
+  });
+  if (!message || message.roomId !== roomId)
+    throw new ApiError(400, "INVALID_INPUT", "읽음 위치가 올바르지 않습니다");
+  const moved = await prisma.roomMember.updateMany({
+    where: {
+      roomId,
+      userId,
+      OR: [{ lastReadSeq: null }, { lastReadSeq: { lt: message.seq } }],
+    },
+    data: {
+      lastReadMessageId: messageId,
+      lastReadAt: new Date(),
+      lastReadSeq: message.seq,
+    },
+  });
+  if (moved.count === 0) {
+    const current = await prisma.roomMember.findUnique({
+      where: { roomId_userId: { roomId, userId } },
+      select: { lastReadMessageId: true },
+    });
+    return { lastReadMessageId: current?.lastReadMessageId ?? null };
+  }
+  return { lastReadMessageId: messageId };
+}
+
+async function assertRoomMember(
+  userId: string,
+  roomId: string,
+): Promise<{ roomId: string; userId: string }> {
+  const membership = await prisma.roomMember.findUnique({
+    where: { roomId_userId: { roomId, userId } },
+  });
+  if (membership) return membership;
+  const room = await prisma.room.findFirst({
+    where: { id: roomId, deletedAt: null },
     select: { id: true },
   });
   if (!room)
@@ -161,11 +507,12 @@ export async function listRoomMessagesBySeq(
 }
 
 // B1: one query for the high-water mark of every room the user belongs to (sync:heads).
+// Deleted rooms drop out here because their memberships were removed with the room (C3).
 export async function listRoomHeads(
   userId: string,
 ): Promise<{ roomId: string; lastSeq: number }[]> {
   const memberships = await prisma.roomMember.findMany({
-    where: { userId },
+    where: { userId, room: { deletedAt: null } },
     select: { room: { select: { id: true, lastSeq: true } } },
   });
   return memberships.map(({ room }) => ({
@@ -240,7 +587,8 @@ export async function saveMessage(
       }
       const room = await tx.room.update({
         where: { id: roomId },
-        data: { lastSeq: { increment: 1 } },
+        // C2: the activity sort advances with the message, in the same transaction.
+        data: { lastSeq: { increment: 1 }, lastMessageAt: new Date() },
         select: { lastSeq: true },
       });
       const message = await tx.message.create({
