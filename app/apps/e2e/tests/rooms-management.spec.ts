@@ -62,6 +62,7 @@ test("읽지 않은 방은 내 방에 배지로 표시되고, 방에서 바닥�
   accounts,
 }) => {
   const roomName = uniqueName("e2e-unread");
+  const greeting = uniqueName("unread-hello");
   const text = uniqueName("unread-ping");
   const alice = await openSession();
   const bob = await openSession();
@@ -76,10 +77,20 @@ test("읽지 않은 방은 내 방에 배지로 표시되고, 방에서 바닥�
     .getByRole("button", { name: "참여하기" })
     .click();
   await expect(roomHeading(bob.page, roomName)).toBeVisible();
+
+  // Bob reads the room to the bottom; the read position is what the divider anchors on later.
+  const readMarked = bob.page.waitForResponse(
+    (response) =>
+      response.request().method() === "PUT" &&
+      /\/api\/rooms\/[^/]+\/read$/.test(new URL(response.url()).pathname),
+  );
+  await sendMessage(bob.page, greeting);
+  await readMarked;
   await backToRoomList(bob.page);
 
   // While bob is away, alice sends a message.
   await sendMessage(alice.page, text);
+  await bob.page.reload();
   const badge = bob.page
     .locator(".room-row")
     .filter({ hasText: roomName })

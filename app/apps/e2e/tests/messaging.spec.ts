@@ -122,9 +122,10 @@ test("서버에 닿지 못해 실패한 메시지는 삭제할 수 있고 상대
   alice.socket.holdSends(true);
   try {
     await sendMessage(alice.page, text);
-    await expect(alice.page.getByRole("button", { name: "삭제" })).toBeVisible({
-      timeout: 20_000,
-    });
+    // exact: the room header also has a "방 삭제" button, which must not match here.
+    await expect(
+      alice.page.getByRole("button", { name: "삭제", exact: true }),
+    ).toBeVisible({ timeout: 20_000 });
     await expect(
       alice.page
         .getByRole("alert")
@@ -133,7 +134,7 @@ test("서버에 닿지 못해 실패한 메시지는 삭제할 수 있고 상대
   } finally {
     alice.socket.holdSends(false);
   }
-  await alice.page.getByRole("button", { name: "삭제" }).click();
+  await alice.page.getByRole("button", { name: "삭제", exact: true }).click();
   await expect(messageLocator(alice.page, text)).toHaveCount(0);
   await expect(messageLocator(bob.page, text)).toHaveCount(0);
   expect(countMessages(roomId)).toBe(0);

@@ -63,6 +63,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [boundary, setBoundary] = useState<SyncBoundary | null>(null);
   // C4: the read position of this visit; the unread divider sits above the first row past it.
   const [readSeq, setReadSeq] = useState<number | null>(null);
+  // The entry position, frozen at arrival: the divider appears once per visit (above what was
+  // unread on arrival) and does not flicker while later marks advance.
+  const entryReadSeq = useRef(0);
   const entryReadSet = useRef(false);
   const [atBottom, setAtBottom] = useState(true);
   const [documentVisible, setDocumentVisible] = useState(true);
@@ -124,7 +127,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   useEffect(() => {
     if (!room || entryReadSet.current) return;
     entryReadSet.current = true;
-    setReadSeq(room.lastRead ? room.lastRead.seq : 0);
+    const start = room.lastRead ? room.lastRead.seq : 0;
+    entryReadSeq.current = start;
+    setReadSeq(start);
   }, [room]);
   const messagesQuery = useInfiniteQuery({
     queryKey: ["messages", roomId],
@@ -213,7 +218,8 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       }
     }
     // B2: the boundary marker sits above the newest backfilled block. C4: the unread divider
-    // sits above the first row past this visit's read position.
+    // sits above the first row that was unread on arrival; it does not come back for later
+    // marks of this visit, so live messages do not make it flicker.
     const marked = [...listed];
     if (boundary) {
       const index = marked.findIndex(
@@ -223,9 +229,13 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       if (index >= 0)
         marked.splice(index, 0, { key: `boundary:${boundary.belowSeq}`, kind: "boundary" });
     }
-    if (readSeq !== null && readSeq > 0) {
+    if (
+      entryReadSeq.current >= 1 &&
+      readSeq !== null &&
+      readSeq <= entryReadSeq.current
+    ) {
       const index = marked.findIndex(
-        (row) => row.kind === "message" && row.message.seq > readSeq,
+        (row) => row.kind === "message" && row.message.seq > entryReadSeq.current,
       );
       if (index >= 0) marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
