@@ -4,6 +4,7 @@
 대상: `app/apps/web`, `app/apps/api`, `app/apps/api/api-spec.md` (커밋 `728e4d2` 기준)
 범위: 지금 설계의 결함과 부족한 점을 메우는 일. 장기 로드맵과 시장 동향은 다루지 않는다(별도 연구 과제).
 보완: 2026-12-02, 모던 웹 가이드(web.dev, MDN Web Docs) 근거 추가. 관련 항목마다 **모던 웹 근거** 목록을 달고, 가이드 관점에서 빠진 4개 항목(D4, E3, F7, F8)을 더했다. 인용한 문서는 6절에 모았다.
+감사 반영: 2026-12-02, PR #1 감사 지적에 따라 A1(유예 구간 쿠키 복구), A2(인증 거부와 일시 장애 구분), B1(브로드캐스트 실패 복구, 멱등 키 위치), B2(구독 준비 후 동기화, 큰 공백 처리), B3(재인증 경합), D1(토큰 버킷 완료 기준), D3(Origin 판정 표), D4(CSP 적용 방식, `frame-ancestors` 범위), E1(제외 방으로 경계 유지), G1(임시 DB 절차), 4절(단계 배치, 추정 전제, 파티셔닝 관계)을 고쳤다.
 
 ---
 
@@ -91,10 +92,27 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 **개선 내용**
 1. **클라이언트 단일화(1차 방어)**: refresh를 Web Locks API(`navigator.locks.request("moa-refresh", …)`)로 직렬화한다. 락을 잡은 뒤 다른 탭이 이미 새 토큰을 받았는지 `BroadcastChannel("moa-auth")`로 확인하고, 받았으면 그 토큰을 재사용한다. 로그인과 로그아웃도 같은 채널로 알려 모든 탭의 상태를 맞춘다.
-2. **서버 유예 구간(2차 방어)**: 업계에서 흔히 쓰는 refresh 유예 구간을 둔다. 직전 토큰이 `usedAt` 후 짧은 시간(예: 10초) 안에 다시 쓰였고 그 후속 토큰이 아직 한 번도 쓰이지 않았다면, 계열을 폐기하지 않고 **같은 후속 세션**의 액세스 토큰을 다시 발급한다. 이를 위해 `Session.replacedById`를 추가한다. 유예 구간 밖의 재사용이나 후속 토큰이 이미 쓰인 뒤의 재사용은 지금처럼 폐기한다.
-3. 탭 사이 경합을 재현하는 통합 테스트를 추가한다. 같은 쿠키로 `POST /refresh`를 동시에 두 번 보냈을 때 둘 다 200이고 계열이 살아 있어야 한다.
+2. **서버 유예 구간(2차 방어)**: 직전 토큰이 `usedAt` 후 짧은 시간(10초) 안에 다시 쓰였고 그 후속 토큰이 아직 한 번도 쓰이지 않았다면, 계열을 폐기하지 않고 **같은 후속 refresh 쿠키와 후속 세션의 액세스 토큰**을 다시 돌려준다.
+   - **후속 쿠키를 복구하는 방법.** 지금 서버는 refresh 토큰의 해시만 저장한다(`session.ts:125-126`, `:155-157`, `:202-208`). 그래서 `replacedById`만으로는 첫 응답을 잃은 클라이언트에 줄 후속 refresh 원문을 되살릴 수 없다. 후속 토큰을 **결정적으로 파생**해 이 문제를 푼다. `R2 = base64url(HMAC-SHA256(REFRESH_DERIVE_KEY, R1 ‖ familyId))`로 만들고, DB에는 지금처럼 `hash(R2)`만 저장한다. 유예 요청이 R1을 들고 오면 서버가 같은 R2를 다시 계산할 수 있으므로 원문이나 암호문을 보관할 필요가 없다. R1을 가진 쪽만 R2를 얻을 수 있어서, 유예 구간이 원래 허용하는 범위보다 노출이 늘지 않는다. `REFRESH_DERIVE_KEY`는 G1의 환경 변수 스키마에 넣는다. 키를 교체하면 유예 구간 안의 요청만 영향을 받는다(최대 10초).
+   - 스키마: `Session.replacedById`(후속 세션 연결)와 `Session.graceUses Int`(유예 재사용 횟수)를 추가한다.
+   - **경우별 동작**
+     | 경우 | 동작 |
+     | --- | --- |
+     | 같은 R1로 동시 요청 2건 이상 | 첫 요청이 R1→R2로 회전한다. 나머지는 유예 경로로 **같은 R2**를 `Set-Cookie`로 받고, 후속 세션의 새 액세스 토큰을 받는다. 모든 응답이 같은 쿠키 값을 쓰므로 결과가 같다. |
+     | 응답이 거꾸로 도착 | 쿠키 값이 모두 R2라서 마지막에 저장된 값이 무엇이든 같다. 액세스 토큰은 모두 같은 후속 세션의 유효한 토큰이다. |
+     | 첫 응답 유실(네트워크 단절, 타임아웃) | 브라우저에는 R1이 남는다. 10초 안에 R1로 다시 시도하면 R2를 받는다(A2의 재시도가 이 경로를 탄다). |
+     | 응답 전에 탭이 닫힘 | 브라우저가 `Set-Cookie`를 저장했다면 R2가, 아니면 R1이 남는다. 10초 안에 다시 열면 복구된다. 10초가 지난 뒤 R1이 오면 탈취와 구별할 수 없으므로 **지금처럼 폐기하고 다시 로그인**하게 한다. 응답 유실과 탭 종료가 겹쳐야만 생기는 드문 경우로 보고 감수한다. |
+     | 유예 구간 밖의 재사용, 후속 토큰이 이미 쓰인 뒤의 재사용, 유예 재사용 5회 초과 | 지금처럼 계열 전체를 폐기한다. |
+     | 로그아웃이나 폐기 직후 R1 | 폐기 검사(`revokedAt`)를 유예 판정보다 먼저 하므로 유예로 살아나지 않는다. |
+   - **보안 트레이드오프**: 탈취된 R1이 정상 회전 직후 10초 안에 쓰이면 공격자도 같은 R2를 받는다. 이때는 탐지가 한 번 늦어진다. 다음 회전에서 R2를 먼저 쓴 쪽이 R3를 받고, 다른 쪽이 R2를 다시 쓰면 그 시점이 유예 구간 밖이므로 재사용으로 탐지되어 계열이 폐기된다. 유예 경로는 IP와 User-Agent를 함께 로그로 남겨(G3) 사후 분석에 쓴다.
+3. **통합 테스트(성공 조건)**
+   - 같은 R1로 `POST /refresh`를 동시에 2건, 5건 보내면 모두 200이고, `Set-Cookie` 값이 모두 같으며, 계열이 살아 있다.
+   - 첫 응답을 버리고 R1로 다시 보내면 R2를 받고, 그 R2로 다음 회전이 성공한다.
+   - 11초 뒤 R1을 쓰면 401이 나고 계열이 폐기되며, 그 계열의 소켓이 끊긴다.
+   - R2가 쓰인 뒤 R1을 쓰거나, 유예 재사용이 6회째가 되면 계열이 폐기된다.
+   - 로그아웃 뒤 유예 구간 안에서 R1을 쓰면 401이 난다.
 
-**예상 효과**: 다중 탭과 복원 시나리오에서 강제 로그아웃이 사라진다. 탈취 탐지는 유예 구간 밖에서 그대로 유지된다.
+**예상 효과**: 다중 탭, 복원, 응답 유실 상황에서 강제 로그아웃이 사라진다. 탈취 탐지는 유예 구간 밖에서 그대로 유지되고, 유예 구간 안의 탈취도 다음 회전에서 탐지된다.
 
 **모던 웹 근거**
 - [MDN — Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API): `navigator.locks.request()`는 같은 출처의 탭과 워커가 공유하는 락이다. refresh를 탭 사이에서 직렬화하는 1차 방어의 표준 근거다.
@@ -110,17 +128,25 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 - 서버는 토큰이 만료되면 소켓을 끊고(`apps/api/src/ws/socket.ts:90`), 클라이언트는 **같은 만료 토큰으로** 즉시 다시 연결을 시도한다. 이 핸드셰이크가 `unauthorized`로 실패해도 refresh를 유도하는 처리가 없어서, 다음 타이머가 돌 때까지 실시간 수신이 멈춘다. 사용자가 알 수 있는 표시도 없다(F2 참고).
 
 **개선 내용**
-1. `api.ts`의 `fetch` 래퍼에 **401 → refresh(single-flight, A1의 락 사용) → 원 요청 1회 재시도**를 넣는다. refresh까지 실패하면 `AuthContext`에 세션 종료를 알리고 `/login?reason=expired`로 보낸다.
-2. 소켓의 `connect_error`가 `unauthorized`이면 refresh 후 새 토큰으로 다시 연결한다. 실패가 이어지면 지수 백오프를 쓰고 상한을 둔다.
-3. 타이머 방식은 유지하되, `visibilitychange`(visible)와 `online` 이벤트에서 토큰 남은 시간을 확인해 2분 이하이면 즉시 refresh한다.
-4. 토큰 만료 시각을 클라이언트가 계산하도록 refresh와 login 응답에 `expiresAt`을 함께 내려준다.
+1. `api.ts`의 `fetch` 래퍼에 **401 → refresh(single-flight, A1의 락 사용) → 원 요청 1회 재시도**를 넣는다.
+2. **refresh 실패를 두 종류로 나눈다.** 일시적인 장애를 세션 만료로 취급하면 복구할 수 있는 상황에서 로그아웃시키게 된다.
+   | refresh 결과 | 판정 | 클라이언트 동작 |
+   | --- | --- | --- |
+   | 401, 403(`INVALID_SESSION`, `SESSION_REUSED`, `ORIGIN_REJECTED`) | **인증 거부** | 세션을 종료하고, 다른 탭에도 `BroadcastChannel`로 알린 뒤 `/login?reason=expired`로 보낸다. |
+   | 네트워크 오류(`fetch`의 `TypeError`), 타임아웃(`AbortSignal.timeout(10_000)`), 5xx, 429 | **재시도 가능** | 로그인 상태를 유지한 채 `degraded`로 표시하고(F2 띠), 지수 백오프(1초부터 최대 60초, 지터 포함)로 다시 시도한다. 429는 `Retry-After`를 따른다. 원 요청은 "다시 시도" 가능한 오류로 화면에 돌려준다. |
+   - 재시도 중 R1이 쓰인 상태라면 A1의 유예 구간(10초) 안에 같은 쿠키로 다시 시도해야 하므로, 첫 재시도는 1초 뒤에 한다.
+   - 서버는 refresh 거부 사유를 오류 코드로 구분해 내려준다(G2의 오류 코드 표).
+3. 소켓의 `connect_error`가 `unauthorized`이면 refresh 후 새 토큰으로 다시 연결한다. refresh가 재시도 가능 오류로 실패하면 위 백오프를 따르고, 인증 거부일 때만 로그아웃한다.
+4. 타이머 방식은 유지하되, `visibilitychange`(visible), `pageshow`(bfcache 복원), `online` 이벤트가 오면 토큰 남은 시간을 확인해 2분 이하이면 즉시 refresh한다. `online`은 "다시 시도해 볼 만하다"는 신호일 뿐 API 서버에 닿는다는 보장이 아니므로, 백오프 대기를 앞당기는 용도로만 쓴다.
+5. 토큰 만료 시각을 클라이언트가 계산하도록 refresh와 login 응답에 `expiresAt`을 함께 내려준다.
+6. 테스트: refresh를 네트워크 오류, 타임아웃, 503으로 실패시키면 로그인 상태가 유지되고 백오프 뒤 복구된다. 401로 실패시키면 모든 탭이 로그인 화면으로 간다.
 
-**예상 효과**: 탭을 오래 두었다가 돌아와도 별도 조작 없이 화면이 이어진다. "가끔 메시지가 안 온다"는 유형의 재현이 어려운 장애가 없어진다.
+**예상 효과**: 탭을 오래 두었다가 돌아와도 별도 조작 없이 화면이 이어진다. 일시적인 네트워크 장애나 서버 재시작 때문에 로그아웃되지 않는다. "가끔 메시지가 안 온다"는 유형의 재현이 어려운 장애가 없어진다.
 
 **모던 웹 근거**
 - [MDN — 401 Unauthorized](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/401): 401 응답은 "재인증하면 다시 시도할 수 있다"는 의미다. 401 → refresh → 1회 재시도 흐름의 근거다.
 - [MDN — Page Visibility API](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API), [MDN — Document: visibilitychange 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilitychange_event): 백그라운드 탭은 타이머가 지연되거나 묶여 실행될 수 있다. 다시 보일 때(`visibilityState === "visible"`) 토큰 남은 시간을 점검하는 근거다.
-- [MDN — Window: online 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Window/online_event): 네트워크가 돌아온 시점을 받아 refresh와 재연결을 시작한다.
+- [MDN — Window: online 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Window/online_event): 브라우저가 네트워크에 다시 붙었다는 신호다. 특정 서버에 닿는다는 보장은 아니므로 **재시도 신호**로만 쓰고, 실제 복구 여부는 refresh와 소켓 연결 결과로 판단한다.
 - [web.dev — Back/forward cache](https://web.dev/articles/bfcache), [MDN — Window: pageshow 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Window/pageshow_event): 뒤로/앞으로 캐시에서 복원된 페이지(`event.persisted`)는 JS 상태가 그대로 살아 있으므로, 복원 시에도 토큰과 소켓 상태를 다시 확인해야 한다.
 - [web.dev — Implement error handling when using the Fetch API](https://web.dev/articles/fetch-api-error-handling), [MDN — AbortSignal.timeout()](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static): 네트워크 오류와 HTTP 오류를 나눠 처리하고, 요청마다 타임아웃을 거는 방법.
 
@@ -134,12 +160,23 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 - 연결이 끊긴 상태에서 보내면 바로 거절되고, 나중에 보낼 큐가 없다. 서버의 `SESSION_SETUP_PENDING` 주석은 "클라이언트가 큐에 넣고 다시 시도한다"고 하지만 실제 클라이언트에는 큐가 없다(`apps/api/src/ws/socket.ts:186` 부근). 계약과 구현이 어긋나 있다.
 
 **개선 내용**
-1. 스키마: `Message.clientId String?`과 `@@unique([senderId, clientId])`를 추가한다.
-2. 프로토콜: `message:send { roomId, text, clientId }`. 서버는 같은 `(senderId, clientId)`가 이미 있으면 **기존 행을 그대로 ack**하고 다시 브로드캐스트하지 않는다.
-3. 클라이언트 보낼 큐: 메시지를 `clientId`(UUID)와 함께 즉시 목록에 "전송 중"으로 표시한다. ack를 받으면 서버 행으로 바꾸고, 실패하면 "다시 보내기 / 삭제"를 보여준다. 재연결과 `SESSION_SETUP_PENDING`이면 큐를 자동으로 다시 보낸다.
-4. `message:new`로 내 메시지가 먼저 도착하면 `clientId`로 낙관적 항목과 맞춰 하나로 합친다.
+1. **스키마(멱등 키)**: 멱등 키는 `Message`가 아니라 **별도 테이블** `MessageSendKey(senderId, clientId, messageId, createdAt)`에 두고 `(senderId, clientId)`를 기본 키로 한다. 메시지 INSERT와 같은 트랜잭션에서 넣고, 7일이 지난 행은 정리한다(C6의 정리 작업과 같은 주기).
+   - 별도 테이블로 두는 이유: 중장기 연구(PR #2)는 `Message`를 `createdAt` 기준 월별 Range 파티셔닝하는 안을 담고 있다. [PostgreSQL의 파티션 테이블](https://www.postgresql.org/docs/current/ddl-partitioning.html)에서는 유니크 제약에 파티션 키 열이 모두 들어가야 하므로 `Message`에 `(senderId, clientId)` 유니크를 걸 수 없다. 처음부터 파티션하지 않는 테이블로 분리해 두면 DB를 바꿀 때 멱등 키를 다시 설계하지 않아도 된다. 파티셔닝을 채택할지는 H1·C7의 DB 전환 결정에서 함께 정하고, 이 테이블은 어느 쪽이든 그대로 쓴다.
+2. **스키마(방 내 순번)**: `Room.lastSeq Int`와 `Message.seq Int`를 추가하고, 메시지 저장 트랜잭션에서 `lastSeq`를 1 올려 그 값을 `seq`로 쓴다. SQLite에서는 `@@unique([roomId, seq])`로 보조 검증을 한다. 파티션을 도입하면 유니크 제약을 `(roomId, seq, createdAt)`으로 바꾸고, 순번이 겹치지 않는다는 보장은 `lastSeq` 증가가 맡는다. 기존 메시지는 방별 `(createdAt, id)` 순서로 순번을 채운다.
+3. **프로토콜**: `message:send { roomId, text, clientId }`. 서버는 같은 `(senderId, clientId)`가 이미 있으면 **기존 행으로 ack하고, 그 행을 다시 브로드캐스트한다**. 클라이언트는 메시지 id로 중복을 걸러내므로 다시 보내도 안전하다. 그래서 "저장은 됐는데 브로드캐스트 전에 오류가 나거나 프로세스가 죽은" 경우, 보낸 사람이 재전송하면 다른 수신자에게도 전달된다.
+4. **수신자 공백 탐지와 재동기화 계약**: 보낸 사람이 재전송하지 않을 수도 있다(탭을 닫은 경우 등). 그래서 수신 쪽에도 독립된 복구 경로를 둔다.
+   - 클라이언트는 방마다 마지막으로 받은 `seq`를 기억한다. `message:new`의 `seq`가 기대값보다 크면 공백으로 보고 B2의 `after` 조회로 빈 구간을 채운다.
+   - 마지막 메시지가 빠진 경우(뒤따르는 메시지가 없어 공백이 드러나지 않음)는 재연결, `visibilitychange`(visible), F2의 "다시 연결됨" 시점에 B2 동기화를 돌려 메운다. 프로세스가 죽은 경우에는 모든 소켓이 다시 연결되므로 이 경로로 복구된다.
+   - 브로드캐스트에서 예외가 나도 ack는 보내고, 실패는 로그와 지표로 남긴다(G3).
+   - 여러 인스턴스로 확장해 브로드캐스트가 외부 어댑터를 거치게 되면, 그때는 트랜잭션 outbox(같은 트랜잭션에 발행 레코드를 쓰고 별도 작업자가 발행)를 H1에서 검토한다. 단일 프로세스에서는 위의 순번 공백 탐지로 충분하다.
+5. **클라이언트 보낼 큐**: 메시지를 `clientId`(UUID)와 함께 즉시 목록에 "전송 중"으로 표시한다. ack를 받으면 서버 행으로 바꾸고, 실패하면 "다시 보내기 / 삭제"를 보여준다. 재연결과 `SESSION_SETUP_PENDING`이면 큐를 자동으로 다시 보낸다. 큐는 메모리에 둔다(IndexedDB 영속화는 2단계 이후 별도 결정).
+6. `message:new`로 내 메시지가 먼저 도착하면 `clientId`로 낙관적 항목과 맞춰 하나로 합친다.
+7. **테스트(성공 조건)**
+   - 같은 `clientId`로 두 번 보내면 행은 1개이고, 두 ack의 메시지 id가 같다.
+   - 저장 직후 브로드캐스트 단계에서 예외를 주입하면 다른 수신자는 그 메시지를 실시간으로 받지 못한다. 그러나 보낸 사람이 재전송하면 받고, 재전송하지 않아도 다음 메시지가 왔을 때 순번 공백을 탐지해 조회로 받는다. 어느 경우든 화면에는 정확히 한 번 나타난다.
+   - 저장 직후 서버 프로세스를 종료하고 다시 띄우면, 다시 연결한 수신자가 B2 동기화로 그 메시지를 받는다.
 
-**예상 효과**: 중복 메시지가 사라지고, 끊긴 상황에서 입력한 메시지도 잃지 않는다. 체감 전송 지연이 거의 0이 된다. 지금은 "새로고침하라"는 안내를 사용자가 직접 처리해야 한다.
+**예상 효과**: 중복 메시지가 사라지고, 연결이 살아 있는 동안 입력한 메시지는 잃지 않는다. 브로드캐스트가 실패해도 수신자가 순번 공백이나 재동기화로 메시지를 되찾는다. 체감 전송 지연이 거의 0이 된다. **범위의 한계**: 보낼 큐는 메모리에 있으므로, 아직 전송되지 않은 메시지는 탭을 닫거나 새로고침하면 사라진다. 이를 막으려면 아래 IndexedDB 영속화를 따로 결정해야 한다.
 
 **모던 웹 근거**
 - [MDN — Crypto.randomUUID()](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/randomUUID): 보안 컨텍스트에서 쓸 수 있는 v4 UUID 생성기. `clientId` 생성에 별도 라이브러리가 필요 없다.
@@ -154,16 +191,22 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 - 이 refetch와 실시간 병합의 경합을 막느라 `pendingLive`, `bufferingHistory`, `settleHistoryBuffer`, 캐시 구독 같은 정교한 장치가 쌓였다(N04, N10, N11 주석). 복잡도 자체가 위험 요인이다.
 
 **개선 내용**
-1. API: `GET /rooms/:id/messages?after=<messageId>&limit=100`을 추가한다. 키셋 정방향 조회이고 `hasMore`를 함께 준다.
-2. 재연결하면 캐시에 있는 가장 최신 메시지 id를 `after`로 넘겨 **빈 구간만** 받아 앞쪽 페이지에 병합한다. `hasMore`가 참이면(공백이 너무 큼) 최신 페이지만 새로 받고 과거 페이지는 버린다.
-3. 대안이나 보완으로 Socket.IO의 `connectionStateRecovery`를 켤 수 있다. 다만 B3에서 재인증 방식을 바꾸기 전에는 서버가 끊는 경우(`io server disconnect`)가 복구 대상이 아니므로, 1번과 2번을 기본으로 한다.
-4. 증분 병합으로 바꾼 뒤에는 refetch와 병합 사이 경합을 막던 버퍼 장치를 줄일 수 있는지 다시 검토한다.
+1. API: `GET /rooms/:id/messages?afterSeq=<seq>&limit=100`을 추가한다. B1의 방 내 순번으로 정방향 조회하고 `hasMore`를 함께 준다.
+2. **구독이 준비된 뒤에 조회한다.** 서버는 연결 뒤 비동기로 방에 가입한다(`socket.ts:101-139`). 가입이 끝나기 전에 증분 조회를 끝내면, 조회 뒤부터 가입 완료 전까지 저장된 메시지는 조회에도 실시간 수신에도 잡히지 않는다. 그래서 순서를 아래처럼 고정한다.
+   1. 서버는 `validated = true`가 되는 순간(모든 `conversation:` 방 가입과 최종 세션 검사가 끝난 뒤) 그 소켓에 `session:ready { rooms: [{ roomId, lastSeq }] }`를 보낸다.
+   2. 클라이언트는 `session:ready`를 받기 전에는 동기화를 시작하지 않는다. 받은 순간부터 그 방의 `message:new`를 버퍼에 모은다.
+   3. `afterSeq = 캐시의 마지막 seq`로 조회한다. 가입이 조회보다 먼저 끝났으므로, 조회 이후에 저장된 메시지는 반드시 실시간으로 버퍼에 들어온다. 조회 결과와 버퍼를 `seq`로 합치고 중복을 지운 뒤 화면에 반영한다.
+   4. 합친 뒤에도 `seq`에 빈 곳이 있으면(B1의 브로드캐스트 실패 등) 그 구간을 한 번 더 조회한다.
+3. **공백이 한 페이지보다 클 때**: `hasMore`가 참이면 **최대 5페이지(500건)까지 이어서 받아** 공백 전체를 채운다. 그래도 남으면 최신 구간으로 건너뛴다. 이때 과거 페이지를 버리지 않고 "여기 사이에 메시지가 더 있습니다" 경계를 남긴다. 사용자가 그 경계까지 스크롤하면 기존의 역방향 커서 조회로 이어 받는다. 어느 쪽이든 누락은 0건이고, 건너뛴 구간은 나중에 채워진다.
+4. 대안이나 보완으로 Socket.IO의 `connectionStateRecovery`를 켤 수 있다. 다만 B3에서 재인증 방식을 바꾸기 전에는 서버가 끊는 경우(`io server disconnect`)가 복구 대상이 아니므로, 1~3번을 기본으로 한다.
+5. 증분 병합으로 바꾼 뒤에는 refetch와 병합 사이 경합을 막던 버퍼 장치(`pendingLive`, `bufferingHistory` 등)를 위의 `seq` 기반 정산으로 대체할 수 있는지 다시 검토한다.
+6. **테스트(성공 조건)**: 다음 세 시점에 각각 메시지를 저장하고, 모든 경우에 그 메시지가 화면에 정확히 한 번 나타나야 한다. (a) 연결 직후, `session:ready` 전 (b) `session:ready` 직후, 조회 시작 전 (c) 조회 응답을 기다리는 중. 공백이 100건, 250건, 600건일 때 누락 0건이고, 요청 수는 각각 1회, 3회, 5회(+ 경계까지 스크롤했을 때의 역방향 조회)다.
 
-**예상 효과**: 재연결 비용이 O(불러온 페이지 수)에서 O(빈 구간)으로 줄고, 이력 병합 코드도 단순해진다.
+**예상 효과**: 재연결 비용이 O(불러온 페이지 수)에서 O(빈 구간)으로 줄고, 구독 준비와 조회 사이의 누락이 구조적으로 사라진다. 이력 병합 코드도 단순해진다.
 
 **모던 웹 근거**
 - [web.dev — Virtualize large lists with react-window](https://web.dev/articles/virtualize-long-lists-react-window): 긴 목록은 보이는 부분만 렌더링한다. 지금 쓰는 Virtuoso의 접근과 같은 원리이며, 불러온 페이지가 늘수록 재요청 비용만 남는다는 점을 보여준다.
-- [web.dev — How large DOM sizes affect interactivity](https://web.dev/articles/dom-size-and-interactivity): DOM 크기가 커질수록 상호작용 지연이 늘어난다. 공백이 클 때 과거 페이지를 버리는 정책의 근거다.
+- [web.dev — How large DOM sizes affect interactivity](https://web.dev/articles/dom-size-and-interactivity): DOM 크기가 커질수록 상호작용 지연이 늘어난다. 공백이 클 때 한 번에 받는 양에 상한(5페이지)을 두고 나머지는 경계 스크롤로 미루는 근거다.
 - [MDN — overflow-anchor](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/overflow-anchor), [web.dev — Cumulative Layout Shift (CLS)](https://web.dev/articles/cls): 위쪽에 이력을 붙일 때 스크롤 위치가 튀지 않도록 하는 스크롤 앵커링과, 예상치 못한 레이아웃 이동을 재는 지표.
 
 #### B3. 토큰 만료 때마다 소켓을 끊는 구조 → 연결 중 재인증 — 난이도 중, P1
@@ -176,6 +219,11 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 - 클라이언트→서버 이벤트 `auth:refresh { token }`을 추가한다. 서버는 새 토큰을 검증하고 `sub`와 계열이 같은지 확인한 뒤 `socket.data.sessionId`와 `expiresAt`을 바꾸고 만료 타이머를 다시 건다. 연결은 유지한다.
 - `AuthContext`가 refresh에 성공하면 `connectSocket()` 대신 이 이벤트를 보낸다. 만료 타이머는 갱신하지 못한 소켓만 끊는 안전장치로 남긴다.
 - 핸드셰이크에서 JWT 페이로드를 직접 base64로 다시 파싱하는 부분(`socket.ts:69`)은 `jwtVerify`가 이미 검증한 `exp`를 `verifyAccessToken`이 반환하게 바꿔 없앤다.
+- **브로드캐스트와 재인증의 경합.** 지금의 브로드캐스트는 수신 소켓의 `sessionId`를 모아 DB를 비동기로 조회한 뒤, 그 결과를 소켓의 **현재** `sessionId`와 비교한다(`socket.ts:265-280`). 그 사이에 `auth:refresh`가 `sessionId`를 바꾸면, 새 세션 id는 조회 결과에 없으므로 유효한 소켓이 끊긴다. 해결 순서는 다음과 같다.
+  1. **E1을 먼저 적용한다.** E1 이후의 브로드캐스트는 `await` 없이 방 단위 `emit` 한 번으로 끝나고, 세션 id로 DB를 조회하지 않으므로 이 경합이 생기지 않는다.
+  2. B3를 E1보다 먼저 배포해야 한다면, 브로드캐스트가 수집 시점의 `(socket, sessionId)` 쌍을 스냅샷으로 들고 가서 그 스냅샷 id로 판정한다. 판정 시점에 소켓의 `sessionId`가 스냅샷과 다르면, 그 소켓은 `auth:refresh`에서 새 세션이 이미 검증되었으므로 끊지 않고 보낸다.
+  3. `auth:refresh` 처리 순서: 새 토큰 검증 → DB에서 새 세션이 유효하고 `familyId`가 같은지 확인(`await`) → **동기 구간에서** 폐기 레지스트리(`isFamilyRevoked`)를 다시 확인한 뒤 `sessionId`, `expiresAt`, 만료 시각 버킷(E1)을 한꺼번에 바꾼다. 다시 확인했을 때 폐기되었으면 소켓을 끊는다. 계열이 다르면 거부하고 끊는다.
+- **테스트(성공 조건)**: (a) 브로드캐스트의 DB 조회가 대기하는 동안 `auth:refresh`로 세션을 바꿔도 그 소켓은 끊기지 않고 메시지를 받는다(E1 전 스냅샷 방식에서). (b) 다른 계열의 토큰으로 `auth:refresh`를 보내면 거부되고 연결이 끊긴다. (c) `auth:refresh`의 DB 확인 중에 계열이 폐기되면 소켓이 끊기고 그 뒤 메시지를 받지 않는다. (d) 1시간 동안 `auth:refresh`만으로 재연결 없이 수신이 이어진다.
 
 **예상 효과**: 주기적인 강제 재연결이 사라진다. 그에 딸린 DB 부하와 수신 공백도 함께 사라진다.
 
@@ -277,7 +325,7 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 | 대상 | 기준(초안) |
 | --- | --- |
-| `message:send` | 사용자별 토큰 버킷 초당 5건, 버스트 10. 넘으면 ack `RATE_LIMITED`와 `retryAfterMs`. |
+| `message:send` | 사용자별 토큰 버킷: 용량(버스트) 10, 초당 5개 보충. 버킷이 비면 ack `RATE_LIMITED`와 `retryAfterMs`. |
 | `POST /rooms` | 사용자별 시간당 10건. |
 | `POST /register` | IP별 시간당 5건. |
 | `POST /refresh` | 계열별 분당 10건. |
@@ -285,6 +333,10 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 - 모든 429에 `Retry-After`를 붙인다. 클라이언트는 남은 시간을 안내한다.
 - argon2 연산은 동시 실행 수에 상한을 둔다(세마포어). 그래야 가입이나 로그인 폭주가 다른 요청을 굶기지 않는다.
+- **완료 기준(테스트)**: 토큰 버킷은 "초당 N건 이상은 거부"가 아니라 **순간 버스트와 지속 처리량**을 따로 제한한다. 그래서 두 가지를 나눠 검증한다(가짜 시계 사용).
+  - 버스트: 버킷이 가득 찬 상태에서 한꺼번에 10건을 보내면 10건 모두 성공하고, 11번째는 `RATE_LIMITED`이며 `retryAfterMs`는 200ms 이하다.
+  - 지속 처리량: 초당 5건으로 60초 동안 보내면 거부가 0건이다. 초당 10건으로 10초 동안(100건) 보내면 성공은 10 + 5×10 = 60건(±1)이고, 나머지 40건은 거부된다.
+  - REST 제한(`/rooms`, `/register`, `/refresh`, 로그인 계정별)은 한도까지 성공하고, 한도 + 1번째가 `429`와 `Retry-After`를 받는다. 창이 지나면 다시 성공한다.
 
 **예상 효과**: 혼자서도 서비스를 마비시킬 수 있는 경로가 막힌다.
 
@@ -301,18 +353,32 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 #### D3. 쿠키 기반 엔드포인트의 Origin 검증 — 난이도 하, P2
 
-**문제점**: `/refresh`와 `/logout`의 CSRF 방어는 `SameSite=Strict`에만 기대고 있다. 같은 사이트에 속한 다른 서브도메인이나 오래된 브라우저 환경에서는 이 방어가 약해진다. 액세스 토큰을 응답 본문으로 돌려주는 `/refresh`는 CORS로 보호되지만, 방어를 한 겹 더 두는 편이 싸다.
+**문제점**: `/refresh`와 `/logout`의 CSRF 방어는 `SameSite=Strict`에만 기대고 있다. 같은 사이트에 속한 다른 서브도메인이나 오래된 브라우저 환경에서는 이 방어가 약해진다. CORS가 막는 범위도 요청 종류에 따라 다르다.
+- **단순 요청**(본문이 없거나 폼 형식이고 사용자 정의 헤더가 없는 POST): preflight 없이 **실제 요청이 서버까지 가서 처리된다**. CORS는 응답을 읽지 못하게 할 뿐이다. 웹 클라이언트는 액세스 토큰이 없을 때 `/refresh`를 본문 없이 보내고(`api.ts`), `/logout`도 본문이 필요 없으므로 이 경우에 해당할 수 있다. 회전이나 로그아웃 같은 부수 효과는 CORS로 막히지 않는다.
+- **preflight 대상 요청**(`Authorization` 헤더나 JSON `Content-Type`이 붙은 경우): preflight가 실패하면 브라우저가 실제 요청을 보내지 않는다. 이 경우에는 CORS가 요청 자체를 막는다.
 
-**개선 내용**: 쿠키를 읽는 엔드포인트에서 `Origin`(없으면 `Sec-Fetch-Site`)이 허용 목록에 있는지 검사하고, 아니면 403을 반환한다.
+**개선 내용**: 쿠키를 읽는 엔드포인트(`/refresh`, `/logout`)에 아래 정책을 적용한다. `Sec-Fetch-Site`는 출처 문자열이 아니라 요청 출처와 대상의 **관계 값**(`same-origin`, `same-site`, `cross-site`, `none`)이다. 그래서 출처를 정확히 알 수 있는 `Origin`을 먼저 보고, `Sec-Fetch-Site`는 보조로만 쓴다.
+
+| 요청 헤더 상태 | 판정 |
+| --- | --- |
+| `Origin`이 있고 허용 목록(`CORS_ORIGINS`, 스킴·호스트·포트 정확히 일치)에 있음 | 허용 |
+| `Origin`이 있지만 허용 목록에 없음 | 403 `ORIGIN_REJECTED` |
+| `Origin: null`(샌드박스 iframe, `data:` URL, 일부 리디렉션 등) | 403 `ORIGIN_REJECTED` |
+| `Origin` 없음, `Sec-Fetch-Site: same-origin` | 허용 |
+| `Origin` 없음, `Sec-Fetch-Site`가 `same-site`, `cross-site`, `none` | 403. `same-site`만으로는 어느 서브도메인에서 왔는지 구별할 수 없으므로 허용하지 않는다. |
+| 두 헤더 모두 없음 | 403. 최신 브라우저는 이 엔드포인트들로 가는 `fetch` POST에 `Origin`을 붙이므로, 두 헤더가 모두 없으면 브라우저가 아닌 클라이언트로 본다. 앞으로 모바일 같은 다른 클라이언트가 생기면 쿠키가 아닌 별도 인증 경로를 둔다. |
+
+- 거부 응답의 오류 코드 `ORIGIN_REJECTED`는 A2에서 **인증 거부**로 분류한다(재시도해도 결과가 같다).
+- 테스트: 위 표의 행마다 요청을 만들어 판정을 확인한다. 허용 목록에 `http://localhost:5173`만 있을 때 `http://127.0.0.1:5173`은 거부되어야 한다(G1의 같은 출처 구성과 함께 확인).
 
 **예상 효과**: 배포 도메인 구성이 바뀌어도 CSRF 방어가 유지된다.
 
 **모던 웹 근거**
 - [MDN — Cross-site request forgery (CSRF)](https://developer.mozilla.org/en-US/docs/Web/Security/Attacks/CSRF): `SameSite` 쿠키는 CSRF 방어의 한 겹일 뿐이며, Origin 검사나 Fetch Metadata 같은 추가 방어를 함께 권한다.
-- [MDN — Origin 헤더](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Origin), [MDN — Sec-Fetch-Site](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site): 검사할 두 헤더의 정의. `Sec-Fetch-Site`는 브라우저가 붙이는 금지 헤더라 스크립트가 위조할 수 없다.
+- [MDN — Origin 헤더](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Origin), [MDN — Sec-Fetch-Site](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site): 검사할 두 헤더의 정의. `Origin`은 출처 문자열(또는 `null`)이고, `Sec-Fetch-Site`는 `same-origin`/`same-site`/`cross-site`/`none` 중 하나인 관계 값이다. 둘 다 브라우저가 붙이는 금지 헤더라 페이지 스크립트가 바꿀 수 없다.
 - [web.dev — Protect your resources from web attacks with Fetch Metadata](https://web.dev/articles/fetch-metadata): `Sec-Fetch-*` 헤더로 리소스 격리 정책을 만드는 방법과 예시 코드.
 - [web.dev — SameSite cookies explained](https://web.dev/articles/samesite-cookies-explained), [web.dev — Understanding "same-site" and "same-origin"](https://web.dev/articles/same-site-same-origin): "same-site"는 등록 가능한 도메인 기준이라 서브도메인끼리는 같은 사이트로 취급된다. 문제점에 적은 서브도메인 위험의 근거다.
-- [MDN — CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS): CORS는 응답 읽기를 막을 뿐 요청 자체(부수 효과)를 막지는 않는다. `/logout`처럼 본문이 필요 없는 요청에 Origin 검증이 필요한 이유다.
+- [MDN — CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS), [MDN — CORS: preflight 요청](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS#preflighted_requests): 단순 요청은 preflight 없이 서버에서 처리되고 CORS는 응답 읽기만 막는다. preflight 대상 요청은 preflight가 실패하면 실제 요청이 전송되지 않는다. 본문 없는 `/refresh`·`/logout`에 Origin 검증이 필요한 이유다.
 
 #### D4. 보안 응답 헤더와 CSP — 난이도 하, P1 _(모던 웹 가이드 보완 항목)_
 
@@ -323,8 +389,18 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 - 클릭재킹 방지(`frame-ancestors`)와 HSTS도 웹 문서 응답에는 보장되지 않는다.
 
 **개선 내용**
-- 웹 문서 응답에 **strict CSP**를 적용한다. `script-src`는 nonce나 hash 기반으로 하고(인라인 테마 스크립트는 hash로 허용), `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`을 둔다. `connect-src`에는 API와 소켓 출처만 넣는다(G1의 `VITE_API_ORIGIN`과 같은 값).
+- 웹 문서 응답에 **strict CSP**를 적용한다. 빌드 결과에는 인라인 테마 스크립트 하나와 Vite가 만든 외부 모듈 스크립트(`<script type="module" src="/assets/index-*.js">`, `<link rel="modulepreload">`, 동적 `import()` 청크)가 있다. 이 둘을 모두 허용하는 방식은 배포 형태에 따라 하나를 고른다.
+  - **정적 호스팅(기본안, hash 기반)**: 빌드 단계의 Vite 플러그인이 `index.html`을 후처리한다. 엔트리의 `<script type="module" src>`를 "`script` 요소를 만들어 `src`를 넣는" 작은 인라인 로더로 바꾸고, 테마 스크립트와 로더 두 개의 SHA-256 해시를 계산해 헤더 설정 파일에 써 넣는다. 정책은 `script-src 'sha256-<테마>' 'sha256-<로더>' 'strict-dynamic'`이다. `'strict-dynamic'` 때문에 해시로 신뢰된 로더가 넣은 엔트리 모듈과, 그 모듈이 불러오는 청크까지 신뢰가 이어진다. 이 방식은 web.dev strict CSP 가이드가 정적 사이트에 권하는 구성이다. 정적 import, `modulepreload`, 동적 `import()`가 대상 브라우저(Chrome, Firefox, Safari 최신 2개 버전)에서 모두 허용되는지는 Report-Only 단계에서 확인한다.
+  - **서버가 `index.html`을 응답마다 만들 수 있는 경우(nonce 기반)**: 응답마다 새 nonce를 만들고 Vite의 `html.cspNonce` 설정으로 생성되는 모든 `script`·`link` 태그에 nonce 자리를 넣은 뒤, 응답 시 실제 값으로 바꾼다. 정책은 `script-src 'nonce-<값>' 'strict-dynamic'`이다. 테마 스크립트에도 같은 nonce를 붙인다.
+  - 두 방식 모두 `object-src 'none'`, `base-uri 'none'`을 함께 둔다. 오래된 브라우저 대비로 `'unsafe-inline' https:`를 뒤에 붙일 수 있다(해시나 `'strict-dynamic'`을 이해하는 브라우저는 무시한다). `connect-src`에는 API와 소켓 출처만 넣는다(G1의 `VITE_API_ORIGIN`과 같은 값).
+- **`frame-ancestors`의 적용 범위**: 이번 항목은 **메인 앱 문서**(로그인, 방 목록, 방 화면)에만 `frame-ancestors 'none'`을 적용해 인증 화면과 대화 화면의 클릭재킹을 막는다. 중장기 연구(PR #2)에 있는 외부 사이트 iframe 임베드 위젯은 이 정책과 충돌하므로, 임베드를 도입할 때는 **전용 응답**(예: `/embed/*` 경로나 별도 서브도메인)을 따로 둔다. 그 응답에만 고객사별 허용 출처를 `frame-ancestors`에 넣고, 메인 앱의 쿠키·refresh 경로는 임베드 응답에서 쓰지 않는다(`SameSite=Strict` 쿠키는 제3자 iframe에서 어차피 전송되지 않는다). 임베드용 인증과 `postMessage` 출처 검증은 PR #2의 임베드 설계에서 정한다. 지금은 경로만 예약해 두고, 메인 앱 정책을 임베드에 맞춰 완화하지 않는다.
 - 처음에는 `Content-Security-Policy-Report-Only`로 배포해 위반을 수집하고, 정리한 뒤 강제 모드로 바꾼다.
+- **완료 기준**
+  - 메인 앱의 모든 문서 응답에 CSP, HSTS, `X-Content-Type-Options`, `Referrer-Policy`, COOP 헤더가 있다(E2E에서 응답 헤더를 확인).
+  - Report-Only로 7일 동안 운영하는 동안 앱 자체 리소스에서 생긴 위반이 0건이다(확장 프로그램이 만든 위반은 제외하고 분류한다).
+  - 강제 모드로 바꾼 뒤 E2E 핵심 시나리오(로그인, 방 입장, 전송, 과거 이력 불러오기, 테마 전환)에서 `securitypolicyviolation` 이벤트가 0건이다.
+  - 해시 목록에 없는 인라인 스크립트를 넣은 테스트 페이지에서는 스크립트가 실행되지 않는다.
+  - 메인 앱 문서를 다른 출처에서 iframe으로 열면 차단된다.
 - 함께 둘 헤더: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`. API는 `secureHeaders` 설정을 명시적으로 적어 기본값 변경에 휘둘리지 않게 한다.
 - 헤더 값은 G1의 환경 변수 스키마에 넣어 개발과 운영에서 다르게 줄 수 있게 한다.
 
@@ -333,7 +409,9 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 **모던 웹 근거**
 - [web.dev — Mitigate cross-site scripting (XSS) with a strict CSP](https://web.dev/articles/strict-csp): nonce·hash 기반 strict CSP 구성법과 Report-Only로 단계적으로 도입하는 절차.
 - [web.dev — Security headers quick reference](https://web.dev/articles/security-headers): CSP, HSTS, X-Content-Type-Options, COOP 등 권장 보안 헤더 한눈에 보기.
-- [MDN — Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), [MDN — CSP: frame-ancestors](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/frame-ancestors): 지시어별 정의. `frame-ancestors`로 클릭재킹을 막는다.
+- [MDN — Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), [MDN — CSP: script-src](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/script-src), [MDN — CSP: frame-ancestors](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/frame-ancestors): 지시어별 정의. `script-src`의 해시·nonce·`'strict-dynamic'` 동작과, `frame-ancestors`로 클릭재킹을 막는 방법(응답마다 허용 출처를 다르게 줄 수 있다).
+- [MDN — Element: securitypolicyviolation 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Element/securitypolicyviolation_event): E2E에서 CSP 위반을 잡는 데 쓰는 이벤트.
+- [Vite — Shared options (`html.cspNonce`)](https://vite.dev/config/shared-options): nonce 기반 방식에서 생성 태그에 nonce 자리를 넣는 설정.
 - [MDN — Strict-Transport-Security](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security), [MDN — X-Content-Type-Options](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options), [MDN — Cross-Origin-Opener-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy): 각 헤더의 의미와 권장 값.
 - [web.dev — Referer and Referrer-Policy best practices](https://web.dev/articles/referrer-best-practices): `strict-origin-when-cross-origin`을 기본 Referrer-Policy로 권하는 근거.
 
@@ -346,11 +424,26 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 폐기는 이미 두 경로로 처리된다. `session:<familyId>` 방 단위의 `disconnectSockets`와 프로세스 내 레지스트리(`isFamilyRevoked`)다. 그래서 5번 DB 일괄 조회는 같은 일을 두 번 하는 셈이다. 방 인원이 N명이면 메시지마다 O(N) 객체를 할당하고 IN 쿼리를 날린다. 개별 `emit`이라 Socket.IO의 방 브로드캐스트 최적화(패킷 한 번 인코딩)도 쓰지 못한다.
 
+다만 지금 코드는 발송 직전에 수신자마다 세 가지를 확인한다(`socket.ts:252-285`). (1) 설정이 끝난 소켓인지(`validated`) (2) 액세스 토큰이 만료되지 않았는지 (3) 세션이 DB와 폐기 레지스트리 양쪽에서 살아 있는지. 또 소켓은 `conversation:` 방에 먼저 가입하고, 그 뒤 최종 세션 검사를 마치고 나서야 `validated = true`가 된다(`socket.ts:136-154`). 따라서 단순히 "방 전체에 `emit`"으로 바꾸면 가입은 했지만 검증이 끝나지 않은 소켓, 만료 타이머가 늦게 도는 소켓, 비동기 제거가 끝나지 않은 폐기 소켓에도 메시지가 갈 수 있다. 개선안은 이 세 경계를 **동기적으로 갱신되는 제외 방**으로 옮겨서 같은 보장을 유지한다.
+
 **개선 내용**
-- 폐기 처리를 **이벤트 기반**으로 정리한다. 폐기를 결정하는 순간 레지스트리를 표시하고(지금도 함), 해당 계열 소켓에 `disconnectSockets`(지금도 함), `socketsLeave`로 모든 `conversation:` 방에서 즉시 제거한다(추가). 이 셋이 동기적으로 끝나면, 이후 브로드캐스트는 `io.to(room).except(revokedRoom).emit()` 한 번으로 충분하다.
-- 전송할 때 세션 확인은 트랜잭션 안의 1회만 남긴다. 멤버십 확인도 같은 트랜잭션에서 처리한다.
-- 결과적으로 메시지당 DB 왕복이 5회에서 2회(트랜잭션 1회 + 커밋)로 줄고, 브로드캐스트는 O(1) 호출이 된다.
-- 지금의 F01 경합 방어가 이 구조에서도 성립하는지는 기존 통합 테스트(로그아웃, 재사용 시 소켓 끊김)와, 폐기와 전송이 동시에 일어나는 경우의 테스트로 검증한다.
+- **제외 방 세 가지**: 기본 in-memory adapter에서 `join`/`leave`와 `io.to().except().emit()`은 `await` 없이 동기적으로 처리된다. 이 성질을 이용해, 발송 직전에 하던 수신자별 확인을 아래 방 소속으로 바꾼다.
+  | 제외 방 | 들어가는 시점 | 나오는 시점 | 대체하는 기존 확인 |
+  | --- | --- | --- | --- |
+  | `pending` | `connection` 직후, 다른 어떤 방보다 먼저 | `setupConnection`의 가입 후 검사(`postJoin`)를 통과하고 `validated = true`로 바꾸는 **같은 동기 구간** | `target.data.validated` |
+  | `revoked` | 폐기를 결정하는 순간. `markFamilyRevoked()` 바로 다음 줄, 같은 동기 구간에서 `io.in("session:<familyId>").socketsJoin("revoked")` | 나오지 않는다(이어서 연결을 끊는다) | 세션 일괄 조회 + `isFamilyRevoked` |
+  | `exp:<버킷>` | 연결과 `auth:refresh`(B3) 때. 버킷은 `ceil(expiresAt / 10초)` | `auth:refresh`로 만료 시각이 바뀌면 옛 버킷에서 나와 새 버킷으로 들어간다(같은 동기 구간) | `now < target.data.expiresAt` |
+- **발송 순서**: 트랜잭션 커밋(`await`) → 아래가 **하나의 동기 구간**: 현재 시각으로 이미 시작된 만료 버킷 목록 계산 → `io.to("conversation:<roomId>").except(["pending", "revoked", ...지난 만료 버킷]).emit("message:new", result)` → `ack`. 확인과 `emit` 사이에 `await`가 없으므로, `emit` 전에 결정된 폐기는 반드시 반영되고 `emit` 뒤에 결정된 폐기는 "폐기 전에 보낸 메시지"가 된다. 이것은 지금의 F01 경계와 같다.
+- **만료 처리**: 만료 버킷은 시작 시각 기준으로 제외하므로 실제 만료보다 최대 10초 **일찍** 차단된다(안전한 방향). 만료 타이머가 이벤트 루프 지연으로 늦게 돌아도, 발송 시점의 시계로 제외하므로 만료된 소켓은 받지 못한다. 정상 클라이언트는 만료 1분 전에 `auth:refresh`(B3)로 버킷을 옮기므로 일찍 차단되는 경우는 갱신에 실패한 소켓뿐이다. 만료 타이머는 연결을 정리하는 용도로 남긴다.
+- **실패 처리**: 저장 뒤 `emit`에서 예외가 나도 ack는 보내고 로그를 남긴다. 받지 못한 수신자는 B1의 순번 공백 탐지와 B2 재동기화로 메시지를 받는다. `pending`에 있는 동안 저장된 메시지는 B2의 `session:ready` → 증분 조회로 받는다.
+- 전송할 때 세션 확인은 트랜잭션 안의 1회만 남기고, 멤버십 확인도 같은 트랜잭션에서 처리한다. 결과적으로 메시지당 DB 왕복이 5회에서 2회(트랜잭션 1회 + 커밋)로 줄고, 브로드캐스트는 O(1) 호출이 된다.
+- **전제와 한계**: 이 보장은 방 조작이 동기적인 단일 프로세스 in-memory adapter에서만 성립한다. Redis adapter처럼 방 조작이 비동기가 되면 성립하지 않으므로, 그때는 H1에서 발송 시점 검증이나 outbox를 다시 설계한다. 이 전제를 코드 주석과 H1 표에 남긴다.
+- **테스트(성공 조건)**
+  - 폐기·전송 경합: 폐기 결정과 전송을 무작위 순서로 1,000회 섞어 실행한다. `markFamilyRevoked`가 `emit` 호출보다 먼저 실행된 경우 폐기된 소켓이 받은 메시지가 0건이다.
+  - 검증 경계: `setupConnection`을 가입 직후와 `postJoin` 검사 중에 멈춰 둔 상태에서 보낸 메시지는 그 소켓에 0건 전달된다. `validated` 이후에는 모두 전달되고, 멈춰 있던 동안의 메시지는 `session:ready` 뒤의 증분 조회로 정확히 한 번 받는다.
+  - 만료 지연: 가짜 시계로 만료 타이머를 30초 늦춰도, `expiresAt`이 지난 소켓이 받은 메시지는 0건이다.
+  - DB 왕복: Prisma 쿼리 이벤트로 세었을 때 메시지당 2회 이하다.
+  - 기존 통합 테스트(로그아웃, 재사용 시 소켓 끊김)가 모두 통과한다.
 
 **예상 효과**: 처리량이 늘고 지연이 줄며, 소켓 코드가 단순해진다.
 
@@ -521,14 +614,20 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 #### G1. 설정 하드코딩과 테스트의 개발 DB 공유 — 난이도 하, **P0**
 
 **문제점**
-- `db.ts`는 `DATABASE_URL`이 반드시 `apps/api/dev.db` 절대경로와 같아야 한다고 강제한다(`db.ts:21`). 그래서 다른 DB 파일, 테스트 DB, 운영 경로를 쓸 수 없다.
+- `db.ts`는 `DATABASE_URL`이 반드시 `apps/api/dev.db` 절대경로와 같아야 한다고 강제한다(`db.ts:21`). Prisma CLI 설정 `app/apps/api/prisma.config.ts:7-10`도 같은 검사를 해서, 값이 다르면 설정을 불러오는 단계에서 예외를 던진다. 그래서 다른 DB 파일, 테스트 DB, 운영 경로를 쓸 수 없고, 임시 DB에 `prisma migrate deploy`를 돌릴 수도 없다.
 - 그 결과 통합 테스트가 **개발 DB를 그대로 쓰고** `afterAll`에서 행을 지운다. 테스트가 실패하거나 중단되면 데이터가 남고, 개발 중에 테스트를 돌리면 로컬 데이터와 섞인다.
 - CORS와 Socket.IO origin(`constants.ts`), 웹의 API 주소(`api.ts`, `socket.ts`)가 `localhost`로 고정되어 있다. 쿠키에 `secure: true`가 고정되어 있어 HTTPS가 아닌 사설 IP 환경에서는 동작하지 않는다.
 
 **개선 내용**
 - API: `zod`로 환경 변수 스키마를 만든다(`DATABASE_URL`, `CORS_ORIGINS`(목록), `COOKIE_SECURE`, `PORT`, `JWT_*`). 경로 일치 검사는 개발 모드의 경고로 낮춘다.
 - 웹: `import.meta.env.VITE_API_ORIGIN`을 쓰고, 개발에서는 Vite proxy(`/api`, `/socket.io`)로 같은 출처를 만든다. 이렇게 하면 `localhost`와 `127.0.0.1`을 섞었을 때 쿠키가 갈라지는 문제도 함께 사라진다.
-- 테스트: 실행마다 임시 SQLite 파일을 만들고 `prisma migrate deploy`를 적용해 격리한다.
+- **두 곳의 경로 검사를 함께 고친다.** `db.ts`와 `prisma.config.ts`의 "`dev.db`와 같아야 한다" 검사를 없애고, 대신 공통 규칙으로 바꾼다. `DATABASE_URL`은 필수이고 `file:` 스킴이어야 하며, 개발 모드에서 기본값과 다르면 경고만 출력한다. `prisma.config.ts`의 `datasource.url`은 지금처럼 `env("DATABASE_URL")`을 쓰므로, 검사만 바꾸면 CLI도 임시 DB를 가리킬 수 있다.
+- **테스트용 임시 DB 절차**(Vitest `globalSetup`)
+  1. `os.tmpdir()` 아래에 `moa-test-<uuid>/test.db` 경로를 만들고 `DATABASE_URL=file:<절대경로>`를 `process.env`에 넣는다. Prisma 클라이언트를 import하기 전에 해야 한다.
+  2. 같은 환경 변수로 `prisma migrate deploy`를 자식 프로세스로 실행한다(`prisma.config.ts`가 이 값을 그대로 쓴다).
+  3. 테스트 파일들은 이 DB를 공유하되, 각 테스트가 자기가 만든 사용자와 방만 쓰도록 이름에 무작위 접미사를 붙인다. 병렬 실행이 필요하면 워커마다 1~2단계를 따로 한다.
+  4. `globalTeardown`에서 Prisma 연결을 닫고 임시 디렉터리를 지운다. 중단되어 남은 디렉터리는 다음 실행이 덮어쓰지 않으므로 개발 DB에는 영향이 없다.
+  - 확인: 테스트를 실행한 전후로 `dev.db`의 수정 시각과 행 수가 바뀌지 않는다.
 
 **예상 효과**: 배포와 CI가 가능한 구조가 되고, 테스트가 개발 데이터를 건드리지 않는다.
 
@@ -577,6 +676,7 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 **개선 내용**
 - 단위: `planLiveMerge`와 `isNewerMessage` 표 기반 테스트(같은 시각 다른 id, 오래된 버퍼 메시지, 중복).
 - 통합(API): 동시 refresh(A1), 멱등 전송(B1), rate limit(D1), `after` 증분 조회(B2).
+- 배치: 위 단위·통합 테스트는 각각 해당 항목(A1, B1, D1, B2 등)과 **같은 PR, 같은 단계**에 넣는다(4절의 테스트 배치 원칙). 이 항목에서 별도로 남는 일은 E2E 확장과 접근성 자동 점검이다.
 - E2E(Playwright, 두 브라우저 컨텍스트): README의 "두 브라우저로 확인" 8단계를 자동화한다. 탭 두 개 시나리오와 오프라인 전환 후 복구 시나리오를 추가한다.
 
 **예상 효과**: 앞으로 이 개선안을 리팩터링할 때 기존의 미세한 경합 방어(N04, N10, N11, F01)가 깨지지 않게 지킬 수 있다.
@@ -597,6 +697,7 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 | 로그인 rate limit 저장소 | `hono-rate-limiter` 기본 메모리 저장소 | 인스턴스 수만큼 제한이 완화된다. |
 | Socket.IO 방 | 기본 in-memory adapter | 다른 인스턴스에 붙은 사용자에게 메시지가 가지 않는다. |
 | `getRealtimeServer()` 전역 | `lib/realtime.ts` | REST와 소켓이 반드시 같은 프로세스여야 한다. |
+| E1의 제외 방(`pending`, `revoked`, `exp:*`) | Socket.IO 방(동기 조작 전제) | 외부 adapter에서는 방 조작이 비동기가 되어 "발송 전에 결정된 폐기는 반드시 반영"이라는 보장이 깨진다. 발송 시점 검증이나 outbox를 다시 설계해야 한다. |
 
 **개선 내용**: 지금 당장 확장할 필요는 없다. 다만 (1) 이 전제를 README와 설계 문서에 명시하고, (2) 위 네 가지를 인터페이스(`RevocationStore`, `RateLimitStore`, `Broadcaster`)로 감싸 메모리 구현을 기본으로 둔다. 확장할 때는 Redis 구현과 `@socket.io/redis-adapter`로 갈아 끼운다. DB 전환(C7)과 같은 시점에 결정한다.
 
@@ -606,21 +707,30 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 
 ## 4. 실행 계획(제안)
 
+**추정의 전제**: 웹과 API를 모두 다루는 개발자 1명이 전담하고, 리뷰어 1명이 PR마다 검토한다. 각 단계 끝에 스테이징 배포 1회와 회귀 확인(자동 테스트 + 두 브라우저 수동 시나리오)을 하며, 그 시간도 기간에 넣었다. 운영 배포는 단계마다 1회다. 기간은 이 전제에서의 대략적인 추정이며 ±50% 정도 차이가 날 수 있다. 사람이 늘거나 배포 절차가 바뀌면 다시 추정한다.
+
+**테스트 배치 원칙**: G4의 테스트는 4단계에 몰아 두지 않는다. 인증과 실시간 경로를 바꾸는 항목은 **그 항목의 테스트를 같은 PR에 넣어야 완료**로 본다. 각 항목의 "테스트(성공 조건)"이 그 기준이다. 4단계에 남는 G4는 E2E 확장과 접근성 자동 점검뿐이다.
+
 | 단계 | 묶음 | 목표 | 완료 기준 |
 | --- | --- | --- | --- |
-| 1단계 (1~2주) | G1 → A1 → A2 → F1 → D1 | 정상 사용 중의 강제 로그아웃·멈춤·남용 제거 | 탭 두 개를 동시에 새로고침해도 세션이 유지된다. 30분 백그라운드 후 복귀하면 수신이 자동으로 재개된다. 초당 6건 이상 전송은 거절된다. 테스트는 임시 DB를 쓴다. |
-| 2단계 (2~3주) | B1 → B3 → B2 → E1 → F2 → G2 → D4 | 전송 신뢰성과 실시간 효율 | 타임아웃 후 다시 보내도 중복이 0건이다. 1시간 사용에 재연결 0회(네트워크 이상이 없을 때). 재연결 시 요청 1회로 공백이 채워진다. 메시지당 DB 왕복은 2회 이하다. 웹 문서 응답에 strict CSP가 적용된다(Report-Only로 시작). |
-| 3단계 (2~3주) | C1 → C6 → C7 → C2 → C3 → C4 → F3 → F5 → F7 | 방 관리와 탐색 | 방 상세, 나가기, 이름 변경, 삭제가 된다. 목록은 페이지 단위로 내려오고, 안 읽음 수가 보이며, 활동 순으로 정렬된다. 화면마다 문서 제목과 포커스가 바뀐다. |
-| 4단계 (지속) | G4, F4, F6, F8, D2, D3, E2, E3, C5, G3, H1 | 품질과 확장 준비 | E2E로 핵심 시나리오와 접근성을 자동 검증한다. 필드 Core Web Vitals를 수집한다. 상태 저장소를 인터페이스로 분리한다. |
+| 1단계 (2~3주) | G1 → A1 → A2 → D1 → F1 → B1 (+ 각 항목의 테스트) | 정상 사용 중의 강제 로그아웃·멈춤·남용·중복 전송 제거 | 테스트는 임시 DB를 쓰고 `dev.db`를 건드리지 않는다. 같은 refresh 쿠키로 동시 요청 2건, 5건을 보내도 모두 같은 쿠키를 받고 세션이 유지된다. 첫 응답을 잃어도 10초 안의 재시도로 복구된다. refresh가 네트워크 오류나 503으로 실패해도 로그아웃되지 않는다. 30분 백그라운드 후 복귀하면 수신이 자동으로 재개된다. 전송 제한은 버스트 10건까지 성공하고 11번째가 거절되며, 초당 5건 지속 전송은 거절 0건이다. 같은 `clientId`로 다시 보내도 행은 1개다. |
+| 2단계 (2~3주) | E1 → B3 → B2 → F2 → G2 → D4(Report-Only) (+ 각 항목의 테스트) | 전송 신뢰성과 실시간 효율 | 폐기·검증 전·만료 지연 경계 테스트에서 잘못 전달된 메시지가 0건이다. 메시지당 DB 왕복은 2회 이하다. 1시간 사용에 재연결 0회(네트워크 이상이 없을 때). 재연결 시 공백 100건 이하는 요청 1회, 500건 이하는 5회 이내로 채워지고, 그보다 크면 경계를 남겨 나중에 채우며, 어느 경우든 누락은 0건이다. 웹 문서 응답에 CSP가 Report-Only로 붙는다. |
+| 3단계 (2~3주) | D4(강제 전환) → C1 → C6 → C7 → C2 → C3 → C4 → F3 → F5 → F7 | 방 관리와 탐색, 보안 헤더 완료 | D4의 완료 기준(Report-Only 7일 위반 0건 후 강제, E2E 위반 0건)을 충족한다. 방 상세, 나가기, 이름 변경, 삭제가 된다. 목록은 페이지 단위로 내려오고, 안 읽음 수가 보이며, 활동 순으로 정렬된다. 화면마다 문서 제목과 포커스가 바뀐다. |
+| 4단계 (지속) | G4(E2E 확장·접근성 자동 점검), F4, F6, F8, D2, D3, E2, E3, C5, G3, H1 | 품질과 확장 준비 | E2E로 핵심 시나리오와 접근성을 자동 검증한다. 필드 Core Web Vitals를 수집한다. 상태 저장소를 인터페이스로 분리한다. |
+
+- B1은 P0이므로 1단계에 넣었다. G1(임시 DB)이 있어야 멱등성 테스트를 안전하게 돌릴 수 있으므로 G1 다음에 둔다.
+- E1을 B3보다 먼저 한다. E1이 브로드캐스트의 세션 일괄 조회를 없애야 B3의 세션 교체와 경합하지 않는다(B3 참고).
+- B2의 `session:ready`는 E1에서 소켓이 `pending` 방을 나오는 것과 같은 동기 구간에서 보내므로, E1 뒤에 둔다.
 
 ### 마이그레이션 메모
 
 - 스키마 변경을 한 번에 몰지 않고 단계별 마이그레이션으로 나눈다.
-  - 1단계: `Session.replacedById`
-  - 2단계: `Message.clientId` + 유니크 인덱스
+  - 1단계: `Session.replacedById`, `Session.graceUses`, `MessageSendKey` 테이블, `Room.lastSeq`, `Message.seq`(기존 메시지는 방별 `(createdAt, id)` 순서로 채움)
+  - 2단계: 스키마 변경 없음(`session:ready`, `auth:refresh`는 프로토콜 변경)
   - 3단계: `Room.createdById`, `lastMessageAt`, `memberCount`, `deletedAt`, `RoomMember.role`, `lastReadMessageId`
 - `Room.createdById`, `memberCount`, `lastMessageAt`은 기존 데이터로 채운다(가장 먼저 가입한 멤버를 소유자로, 멤버 수와 마지막 메시지 시각은 집계해서).
-- 소켓 프로토콜 변경(`clientId`, `auth:refresh`, 새 이벤트)은 하위 호환으로 추가한다. 서버가 `clientId`가 없는 전송도 당분간 받게 하면 웹과 API를 따로 배포할 수 있다.
+- 소켓 프로토콜 변경(`clientId`, `seq`, `session:ready`, `auth:refresh`, 새 이벤트)은 하위 호환으로 추가한다. 서버가 `clientId`가 없는 전송도 당분간 받게 하고, 옛 클라이언트는 `seq`와 `session:ready`를 무시해도 동작하게 하면 웹과 API를 따로 배포할 수 있다.
+- **DB 전환·파티셔닝과의 관계**: 중장기 연구(PR #2)의 `Message` 월별 Range 파티셔닝을 채택하면, PostgreSQL 규칙상 `Message`의 유니크 제약에는 파티션 키(`createdAt`)가 들어가야 한다. 그래서 이 문서는 멱등 키를 파티션하지 않는 `MessageSendKey`에 두고(B1), `(roomId, seq)` 유니크는 파티션 도입 시 `(roomId, seq, createdAt)`으로 바꾸도록 정했다. 파티셔닝 채택 여부는 H1·C7의 DB 전환 결정에서 정하고, 그 결정은 1단계 마이그레이션 설계를 바꾸지 않는다.
 
 ---
 
@@ -648,10 +758,13 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 | [MDN — Sec-Fetch-Site](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site) | D3 |
 | [web.dev — Fetch Metadata](https://web.dev/articles/fetch-metadata) | D3 |
 | [MDN — CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS) | D3 |
+| [MDN — CORS: preflight 요청](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS#preflighted_requests) | D3 |
 | [web.dev — Mitigate XSS with a strict CSP](https://web.dev/articles/strict-csp) | D4 |
 | [web.dev — Security headers quick reference](https://web.dev/articles/security-headers) | D4 |
 | [MDN — Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy) | D4 |
 | [MDN — CSP: frame-ancestors](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/frame-ancestors) | D4 |
+| [MDN — CSP: script-src](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/script-src) | D4 |
+| [MDN — Element: securitypolicyviolation 이벤트](https://developer.mozilla.org/en-US/docs/Web/API/Element/securitypolicyviolation_event) | D4 |
 | [MDN — Strict-Transport-Security](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security) | D4 |
 | [MDN — X-Content-Type-Options](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options) | D4 |
 | [MDN — Cross-Origin-Opener-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy) | D4 |
@@ -743,3 +856,10 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 | [MDN — prefers-reduced-motion](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/At-rules/@media/prefers-reduced-motion) | F7 |
 | [web.dev Learn Accessibility — Automated testing](https://web.dev/learn/accessibility/test-automated) | F7, G4 |
 | [web.dev Learn Testing](https://web.dev/learn/testing) | G4 |
+
+### 웹 가이드 외 참고(감사 반영 시 추가)
+
+| 문서 | 관련 항목 |
+| --- | --- |
+| [Vite — Shared options (`html.cspNonce`)](https://vite.dev/config/shared-options) | D4 |
+| [PostgreSQL — Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) | B1, 4절 마이그레이션 메모 |
