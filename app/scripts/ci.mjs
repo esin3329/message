@@ -1,6 +1,7 @@
 // Regression order from docs/design-improvement.md section 4. Each stage runs only if the
 // previous one passed; a failure is never retried. Stages 3-5 use the temporary test database
-// (apps/api/vitest.global-setup.ts), so dev.db must be byte-identical afterwards.
+// (apps/api/vitest.global-setup.ts) and stage 6 its own temporary database and ports
+// (apps/e2e/support/stack.ts), so dev.db must be byte-identical afterwards.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -32,6 +33,10 @@ const stages = [
     commands: [`${pnpm} --filter @repo/api test:integration`],
   },
   { name: "5 소켓 경합", commands: [`${pnpm} --filter @repo/api test:race`] },
+  {
+    name: "6 E2E (Playwright, 두 브라우저)",
+    commands: [`${pnpm} --filter @repo/e2e test:e2e`],
+  },
 ];
 
 const fingerprint = () =>
