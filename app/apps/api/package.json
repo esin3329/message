@@ -23,7 +23,11 @@
     "db:migrate": "prisma migrate dev --name init",
     "db:generate": "prisma generate",
     "db:seed": "prisma db seed",
-    "test": "vitest run --config vitest.config.ts"
+    "test": "vitest run --config vitest.config.ts",
+    "test:unit": "vitest run --config vitest.config.ts .unit.test.ts",
+    "test:regression": "vitest run --config vitest.config.ts src/app.integration.test.ts",
+    "test:integration": "vitest run --config vitest.config.ts .integration.test.ts --exclude src/app.integration.test.ts",
+    "test:race": "vitest run --config vitest.config.ts .race.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "2.1.4",

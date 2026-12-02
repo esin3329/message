@@ -4,10 +4,20 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
+import { env } from "../lib/env.js";
 import { errorBody } from "../lib/errors.js";
+import {
+  clientAddress,
+  limitRequests,
+  loginFailureTracker,
+  refreshLimiter,
+  registerLimiter,
+  tooManyRequests,
+} from "../lib/rateLimit.js";
 import { getRealtimeServer } from "../lib/realtime.js";
 import {
   createSession,
+  findRefreshFamilyId,
   revokeRefreshToken,
   rotateSession,
 } from "../lib/session.js";
@@ -45,7 +55,7 @@ const credentialsValidator = zValidator(
 const cookieOptions = {
   path: "/api/auth",
   httpOnly: true,
-  secure: true,
+  secure: env.COOKIE_SECURE,
   sameSite: "Strict" as const,
   maxAge: 7 * 24 * 60 * 60,
 };
@@ -87,8 +97,22 @@ const loginLimit = rateLimiter({
     c.json(errorBody("RATE_LIMITED", "요청 횟수를 초과했습니다"), 429),
 });
 
+type AuthEnv = { Variables: AuthVariables };
+const addressKey = (c: Context<AuthEnv>): string | undefined => {
+  const address = clientAddress(c);
+  return address === undefined ? undefined : `ip:${address}`;
+};
+// D1: five registrations per hour per address.
+const registerLimit = limitRequests<AuthEnv>(registerLimiter, addressKey);
+// D1: ten refreshes per minute per session family; unknown cookies fall back to the address.
+const refreshLimit = limitRequests<AuthEnv>(refreshLimiter, async (c) => {
+  const token = getCookie(c, refreshCookie);
+  const familyId = token ? await findRefreshFamilyId(token) : null;
+  return familyId ? `family:${familyId}` : addressKey(c);
+});
+
 const auth = new Hono<{ Variables: AuthVariables }>()
-  .post("/register", credentialsValidator, async (c) => {
+  .post("/register", credentialsValidator, registerLimit, async (c) => {
     const body = c.req.valid("json");
     const result = await registerUser(
       normalizeUsername(body.username),
@@ -103,11 +127,13 @@ const auth = new Hono<{ Variables: AuthVariables }>()
   })
   .post("/login", loginLimit, credentialsValidator, async (c) => {
     const body = c.req.valid("json");
-    const user = await authenticateUser(
-      normalizeUsername(body.username),
-      body.password,
-    );
-    if (!user)
+    const account = normalizeUsername(body.username);
+    // D1: per-account failure accounting, independent of the client address.
+    const blocked = loginFailureTracker.check(account);
+    if (!blocked.allowed) return tooManyRequests(c, blocked.retryAfterMs);
+    const user = await authenticateUser(account, body.password);
+    if (!user) {
+      loginFailureTracker.recordFailure(account);
       return c.json(
         errorBody(
           "INVALID_CREDENTIALS",
@@ -115,11 +141,17 @@ const auth = new Hono<{ Variables: AuthVariables }>()
         ),
         401,
       );
+    }
+    loginFailureTracker.reset(account);
     const session = await createSession(user.id);
     putRefreshCookie(c, session.refreshToken);
-    return c.json({ accessToken: session.accessToken, user });
+    return c.json({
+      accessToken: session.accessToken,
+      expiresAt: session.expiresAt,
+      user,
+    });
   })
-  .post("/refresh", async (c) => {
+  .post("/refresh", refreshLimit, async (c) => {
     const token = getCookie(c, refreshCookie);
     if (!token)
       return c.json(
@@ -135,16 +167,39 @@ const auth = new Hono<{ Variables: AuthVariables }>()
       deleteCookie(c, refreshCookie, {
         path: "/api/auth",
         httpOnly: true,
-        secure: true,
+        secure: env.COOKIE_SECURE,
         sameSite: "Strict",
       });
       return c.json(
-        errorBody("INVALID_SESSION", "세션을 복원할 수 없습니다"),
+        result.status === "reused"
+          ? errorBody("SESSION_REUSED", "세션을 복원할 수 없습니다")
+          : errorBody("INVALID_SESSION", "세션을 복원할 수 없습니다"),
         401,
       );
     }
+    if (result.grace) {
+      // The grace window replays a rotation, so who asked is the only signal that can tell a
+      // lost response from a stolen token afterwards (A1).
+      let address = "unknown";
+      try {
+        address = getConnInfo(c).remote.address ?? address;
+      } catch {
+        address = "unknown";
+      }
+      console.warn(
+        JSON.stringify({
+          event: "refresh.grace",
+          familyId: result.familyId,
+          ip: address,
+          userAgent: c.req.header("User-Agent") ?? "",
+        }),
+      );
+    }
     putRefreshCookie(c, result.refreshToken);
-    return c.json({ accessToken: result.accessToken });
+    return c.json({
+      accessToken: result.accessToken,
+      expiresAt: result.expiresAt,
+    });
   })
   .post("/logout", async (c) => {
     const familyId = await revokeRefreshToken(getCookie(c, refreshCookie));
@@ -153,7 +208,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
     deleteCookie(c, refreshCookie, {
       path: "/api/auth",
       httpOnly: true,
-      secure: true,
+      secure: env.COOKIE_SECURE,
       sameSite: "Strict",
     });
     return c.body(null, 204);

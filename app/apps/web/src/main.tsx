@@ -2,6 +2,7 @@ import { Suspense, lazy, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { LoadingScreen } from "./components/LoadingScreen";
 import { AuthProvider, useAuth } from "./hooks/AuthContext";
 import { ThemeProvider } from "./hooks/ThemeContext";
 import "./styles/tokens.css";
@@ -15,16 +16,20 @@ const queryClient = new QueryClient({
 });
 
 function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { user, ready } = useAuth();
-  if (!ready)
-    return <main className="loading-screen">대화를 준비하고 있어요…</main>;
-  return user ? children : <Navigate to="/login" replace />;
+  const { user, ready, endedReason } = useAuth();
+  if (!ready) return <LoadingScreen message="대화를 준비하고 있어요…" />;
+  if (user) return children;
+  return (
+    <Navigate
+      to={endedReason ? `/login?reason=${endedReason}` : "/login"}
+      replace
+    />
+  );
 }
 
 function LoginRoute() {
   const { user, ready } = useAuth();
-  if (!ready)
-    return <main className="loading-screen">대화를 준비하고 있어요…</main>;
+  if (!ready) return <LoadingScreen message="대화를 준비하고 있어요…" />;
   return user ? <Navigate to="/rooms" replace /> : <LoginPage />;
 }
 
@@ -35,9 +40,7 @@ function App() {
         <ThemeProvider>
           <BrowserRouter>
             <Suspense
-              fallback={
-                <main className="loading-screen">화면을 불러오는 중…</main>
-              }
+              fallback={<LoadingScreen message="화면을 불러오는 중…" />}
             >
               <Routes>
                 <Route path="/login" element={<LoginRoute />} />

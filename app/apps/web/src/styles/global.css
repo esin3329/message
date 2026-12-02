@@ -1,3 +1,6 @@
+:root {
+  --tap-target: 3rem;
+}
 * {
   box-sizing: border-box;
 }
@@ -56,6 +59,11 @@ a:focus-visible {
   gap: var(--space-4);
   color: var(--color-fg-muted);
 }
+.loading-screen h1 {
+  margin-bottom: 1em;
+  font-size: inherit;
+  font-weight: inherit;
+}
 .auth-layout {
   min-height: 100vh;
   display: grid;
@@ -96,6 +104,7 @@ a:focus-visible {
   justify-content: space-between;
 }
 .brand {
+  min-height: var(--tap-target);
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -116,6 +125,7 @@ a:focus-visible {
 .theme-toggle,
 .quiet-button,
 .back-button {
+  min-height: var(--tap-target);
   padding: 0.55rem 0.75rem;
   border: 1px solid var(--color-border);
   border-radius: 999px;
@@ -158,6 +168,7 @@ p {
   background: var(--color-surface-raised);
 }
 .auth-tabs button {
+  min-height: var(--tap-target);
   flex: 1;
   padding: 0.65rem;
   border: 0;
@@ -203,9 +214,10 @@ p {
 }
 .password-field button {
   position: absolute;
-  right: 0.7rem;
-  min-height: 1.5rem;
-  padding: 0.2rem 0.25rem;
+  right: 0.2rem;
+  min-width: var(--tap-target);
+  min-height: var(--tap-target);
+  padding: 0.2rem 0.5rem;
   border: 0;
   background: transparent;
   color: var(--color-accent);
@@ -373,6 +385,7 @@ p {
   transform: translateY(-1px);
 }
 .room-item {
+  min-height: var(--tap-target);
   flex: 1;
   gap: 0.9rem;
   min-width: 0;
@@ -404,6 +417,11 @@ p {
   font-size: 0.75rem;
 }
 .join-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--tap-target);
+  min-height: var(--tap-target);
   padding: 0.55rem 0.8rem;
   border: 1px solid var(--color-border);
   border-radius: 999px;
@@ -440,8 +458,8 @@ p {
 }
 .back-button {
   display: grid;
-  width: 2.5rem;
-  height: 2.5rem;
+  width: var(--tap-target);
+  height: var(--tap-target);
   place-items: center;
   padding: 0;
   font-size: 1.1rem;
@@ -516,6 +534,33 @@ p {
   font-size: 0.64rem;
   white-space: nowrap;
 }
+.message-sending .message-body {
+  opacity: 0.7;
+}
+.message-delivery {
+  grid-column: 1 / -1;
+  color: var(--color-fg-muted);
+  font-size: 0.68rem;
+}
+.message-delivery-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.6rem;
+  color: var(--color-danger);
+}
+.message-delivery-actions {
+  display: inline-flex;
+  gap: 0.4rem;
+}
+.message-delivery-actions button {
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 0.68rem;
+}
 .conversation-empty {
   display: grid;
   height: 100%;
@@ -542,15 +587,17 @@ p {
 }
 .chat-composer textarea {
   min-height: 2.8rem;
-  max-height: 9rem;
-  resize: vertical;
+  /* 최대 6줄: 줄 높이(body 1.55) × 6 + 위아래 패딩(0.85rem × 2). 넘으면 스크롤. */
+  max-height: calc(6 * var(--line-height-body) * 1em + 1.7rem);
+  field-sizing: content;
+  resize: none;
   border: 0;
   background: transparent;
 }
 .send-button {
   display: grid;
-  width: 2.7rem;
-  height: 2.7rem;
+  width: var(--tap-target);
+  height: var(--tap-target);
   flex: 0 0 auto;
   place-items: center;
   border: 0;
@@ -623,5 +670,28 @@ p {
   }
   .message {
     max-width: 88%;
+  }
+}
+.composer-count {
+  position: absolute;
+  right: 0.75rem;
+  bottom: calc(100% + 0.3rem);
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-fg-muted);
+  font-size: 0.75rem;
+}
+.composer-count[data-low] {
+  color: var(--color-fg);
+  font-weight: var(--font-weight-strong);
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
   }
 }

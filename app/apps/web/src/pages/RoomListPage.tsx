@@ -5,11 +5,16 @@ import { api } from "../api";
 import { useAuth } from "../hooks/AuthContext";
 import { ThemeToggle } from "../components/Inputs";
 import { RoomListItem } from "../components/RoomListItem";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
+import { useFocusOnMount } from "../hooks/useFocusOnMount";
+import { rateLimitMessage } from "../rateLimitMessage";
 
 export default function RoomListPage(): ReactElement {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  useDocumentTitle("대화방");
+  const headingRef = useFocusOnMount<HTMLHeadingElement>();
   const [roomName, setRoomName] = useState("");
   const [error, setError] = useState("");
   const roomsQuery = useQuery({
@@ -25,7 +30,7 @@ export default function RoomListPage(): ReactElement {
     setError("");
     const response = await api.api.rooms.$post({ json: { name: roomName } });
     if (!response.ok) {
-      setError("대화방을 만들지 못했습니다");
+      setError(rateLimitMessage(response) ?? "대화방을 만들지 못했습니다");
       return;
     }
     const room = await response.json();
@@ -72,7 +77,9 @@ export default function RoomListPage(): ReactElement {
       <section className="welcome-panel">
         <div>
           <span className="eyebrow">YOUR SPACE</span>
-          <h1>어떤 이야기를 나눌까요?</h1>
+          <h1 ref={headingRef} tabIndex={-1}>
+            어떤 이야기를 나눌까요?
+          </h1>
           <p>관심 있는 대화방에 참여하거나 새 대화를 시작해 보세요.</p>
         </div>
         <div className="welcome-illustration" aria-hidden="true">

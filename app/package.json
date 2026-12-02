@@ -13,7 +13,9 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "corepack pnpm -r test",
-    "lhci": "corepack pnpm exec lhci autorun --config=lighthouserc.cjs"
+    "lhci": "corepack pnpm exec lhci autorun --config=lighthouserc.cjs",
+    "typecheck": "corepack pnpm --filter @repo/web exec tsc -b && corepack pnpm --filter @repo/e2e exec tsc --noEmit",
+    "ci": "node scripts/ci.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",

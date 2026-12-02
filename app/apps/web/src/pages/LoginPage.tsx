@@ -1,7 +1,9 @@
 import { useActionState, useState, type ReactElement } from "react";
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { useAuth } from "../hooks/AuthContext";
 import { PasswordInput, ThemeToggle } from "../components/Inputs";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
+import { useFocusOnMount } from "../hooks/useFocusOnMount";
 
 type FormState = { error: string | null };
 const initialState: FormState = { error: null };
@@ -10,6 +12,9 @@ export default function LoginPage(): ReactElement {
   const { login, register } = useAuth();
   const [mode, setMode] = useState<"login" | "register">("login");
   const navigate = useNavigate();
+  useDocumentTitle("로그인");
+  const headingRef = useFocusOnMount<HTMLHeadingElement>();
+  const expired = useSearchParams()[0].get("reason") === "expired";
   const [state, action, pending] = useActionState(
     async (_previous: FormState, formData: FormData): Promise<FormState> => {
       const username = String(formData.get("username") ?? "");
@@ -53,13 +58,20 @@ export default function LoginPage(): ReactElement {
         </header>
         <div className="auth-intro">
           <span className="eyebrow">MESSAGE, BETTER</span>
-          <h1>{mode === "login" ? "다시 만나 반가워요" : "함께 대화해요"}</h1>
+          <h1 ref={headingRef} tabIndex={-1}>
+            {mode === "login" ? "다시 만나 반가워요" : "함께 대화해요"}
+          </h1>
           <p>
             {mode === "login"
               ? "로그인하고 이어서 대화를 나눠보세요."
               : "계정을 만들고 대화방에 참여해 보세요."}
           </p>
         </div>
+        {expired && (
+          <p className="form-error" role="status">
+            로그인 세션이 만료되었습니다. 다시 로그인해 주세요.
+          </p>
+        )}
         <div className="auth-tabs" role="tablist" aria-label="인증 방식">
           <button
             type="button"

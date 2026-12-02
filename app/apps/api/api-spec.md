@@ -1,19 +1,94 @@
 # API contract
 
-Base URL: `http://localhost:3000`; JSON errors use `{ "error": { "code", "message" } }`. Authenticated REST requests use `Authorization: Bearer <access JWT>`.
+Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:5173`의 `/api`·`/socket.io` 프록시); JSON errors use `{ "error": { "code", "message" } }`. Authenticated REST requests use `Authorization: Bearer <access JWT>`.
 
-| Method and path                           | Body/query               | Result                                                       |
-| ----------------------------------------- | ------------------------ | ------------------------------------------------------------ |
-| `POST /api/auth/register`                 | `{ username, password }` | `201 { user }`; normalized username; duplicate `409`         |
-| `POST /api/auth/login`                    | `{ username, password }` | `200 { accessToken, user }`; refresh cookie is HttpOnly only |
-| `POST /api/auth/refresh`                  | refresh cookie           | rotates one-time refresh session; `200 { accessToken }`      |
-| `POST /api/auth/logout`                   | refresh cookie           | revokes session and closes its sockets; `204`                |
-| `GET /api/auth/me`                        | Bearer access JWT        | `200 { user }`                                               |
-| `GET /api/rooms`                          | Bearer                   | public room metadata including current-user membership       |
-| `POST /api/rooms`                         | `{ name }`; Bearer       | `201 room`; creator joins atomically                         |
-| `POST /api/rooms/:id/members/me`          | Bearer                   | idempotent self-join, `201 { roomId, userId }`               |
-| `GET /api/rooms/:id/messages?cursor=<id>` | Bearer                   | joined users only; 30 newest-first messages and `nextCursor` |
+| Method and path                                                            | Body/query                          | Result                                                                                                                                  |
+| -------------------------------------------------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/auth/register`                                                  | `{ username, password }`            | `201 { user }`; normalized username; duplicate `409`                                                                                    |
+| `POST /api/auth/login`                                                     | `{ username, password }`            | `200 { accessToken, expiresAt, user }`; refresh cookie is HttpOnly only                                                                  |
+| `POST /api/auth/refresh`                                                   | refresh cookie                      | rotates the refresh session; `200 { accessToken, expiresAt }` + `Set-Cookie`; reuse inside the 120 s grace window is answered, see below |
+| `POST /api/auth/logout`                                                    | refresh cookie                      | revokes session and closes its sockets; `204`                                                                                           |
+| `GET /api/auth/me`                                                         | Bearer access JWT                   | `200 { user }`                                                                                                                          |
+| `GET /api/rooms`                                                           | Bearer                              | public room metadata including current-user membership                                                                                  |
+| `POST /api/rooms`                                                          | `{ name }`; Bearer                  | `201 room`; creator joins atomically                                                                                                    |
+| `POST /api/rooms/:id/members/me`                                           | Bearer                              | idempotent self-join, `201 { roomId, userId }`                                                                                          |
+| `GET /api/rooms/:id/messages?cursor=<id>`                                  | Bearer                              | joined users only; 30 newest-first messages and `nextCursor` (messages carry `seq`)                                                     |
+| `POST /api/csp-report`                                                     | `application/csp-report` 또는 `application/reports+json`, 16KB 이하 | `204`; 인증 없음; 위반 지시어·차단 URI·문서 URI만 로그. 주소별 분당 60건                             |
+| `GET /api/rooms/:id/messages?afterSeq=<n>\|beforeSeq=<n>\|limit=<n>`      | Bearer                              | joined users only; sequence window `{ messages (seq ascending), hasMore }`, see below                                                   |
 
-Socket.IO handshake uses `auth: { token }`; joined rooms are server-owned `conversation:<roomId>`. `message:send` accepts `{ roomId, text }`, persists before `message:new`, and acks the stored message or `{ error }`.
+## 인증 토큰
 
-Input limits: username 3–32 ASCII letters/digits/underscore/hyphen; password 12–128 chars; room name 1–80 chars; message 1–4000 chars.
+- 액세스 JWT 15분. `login`/`refresh` 응답의 `expiresAt`(ISO 8601, 초 단위)은 그 만료 시각이다. 클라이언트는 이 값으로 갱신 시점을 계산한다.
+- refresh 토큰 7일, `HttpOnly`, `SameSite=Strict`, `path=/api/auth`, `Secure`는 `COOKIE_SECURE`(기본 `true`). 한 번 쓰면 회전한다.
+- **유예 구간(120초).** 회전된 토큰 R1을 120초 안에 다시 보내면(여러 탭의 동시 refresh, 응답 유실 뒤 재시도) 계열을 폐기하지 않고 **같은 후속 refresh 쿠키 R2**와 후속 세션의 새 액세스 토큰을 돌려준다. R2는 `HMAC-SHA256(REFRESH_DERIVE_KEY, R1 ‖ familyId)`로 결정적으로 파생하며 DB에는 해시만 저장한다. 체인의 어느 위치(R2 제시 → R3)에도 같은 규칙이 적용된다.
+- 계열 전체를 폐기하는 경우: 유예 밖(121초 이후) 재사용, 두 단계 이전 토큰, 토큰당 유예 재사용 6회째, 유예가 연속 3회 회전에 걸쳐 쓰임. 폐기·로그아웃된 계열의 토큰은 유예 판정보다 먼저 거부된다. 폐기되면 그 계열의 소켓을 끊고 쿠키를 지운다.
+- 유예 경로는 `refresh.grace` JSON 로그(familyId, IP, User-Agent)를 남긴다.
+
+## 오류 코드
+
+| 코드                    | HTTP / 위치                  | 의미                                                              | 클라이언트 동작                                                     |
+| ----------------------- | ---------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `INVALID_INPUT`         | 400, 소켓 ack                | 입력 형식 오류                                                    | 입력 수정                                                           |
+| `INVALID_CURSOR`        | 400                          | 메시지 커서가 방에 속하지 않음                                    | 처음부터 다시 조회                                                  |
+| `UNAUTHENTICATED`       | 401                          | 액세스 토큰 없음·만료·세션 폐기                                   | refresh 후 원 요청 1회 재시도                                       |
+| `INVALID_CREDENTIALS`   | 401                          | 로그인 실패                                                       | 입력 수정                                                           |
+| `INVALID_SESSION`       | 401(refresh), 소켓 ack       | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료          | **인증 거부**: 세션 종료, `/login?reason=expired`                   |
+| `SESSION_REUSED`        | 401(refresh)                 | 유예 밖 재사용, 두 단계 이전 토큰, 유예 상한 초과, 폐기된 계열    | **인증 거부**: 세션 종료, `/login?reason=expired`                   |
+| `CLIENT_ID_CONFLICT`    | 소켓 ack                     | 같은 `clientId`가 이미 다른 방·다른 내용으로 저장되어 있음       | 자동 재시도 없이 실패로 두고, 새 `clientId`로 다시 보내기         |
+| `PAYLOAD_TOO_LARGE`     | 413                          | `/api/csp-report` 본문이 16KB 초과                                | -                                                                   |
+| `UNSUPPORTED_MEDIA_TYPE` | 415                         | `/api/csp-report`의 지원하지 않는 Content-Type                    | -                                                                   |
+| `ROOM_NOT_FOUND`        | 404                          | 없는 방                                                           | 목록으로                                                            |
+| `ROOM_FORBIDDEN`        | 403, 소켓 ack                | 방 참여자가 아님                                                  | 참여 안내                                                           |
+| `USERNAME_TAKEN`        | 409                          | 사용 중인 사용자명                                                | 입력 수정                                                           |
+| `RATE_LIMITED`          | 429, 소켓 ack                | 제한 초과. HTTP는 `Retry-After`(초), 소켓은 `retryAfterMs`        | 남은 시간 안내 후 대기, 소켓 전송은 큐에서 자동 재시도              |
+| `SESSION_SETUP_PENDING` | 소켓 ack                     | 연결 직후 방 가입이 끝나기 전                                     | 큐에 두고 곧 다시 시도(웹은 자동)                                   |
+| `INTERNAL_ERROR`        | 500, 소켓 ack                | 서버 오류                                                         | 사용자에게 다시 시도 안내                                           |
+
+refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVALID_SESSION`, `SESSION_REUSED`, `ORIGIN_REJECTED`)은 **인증 거부**로 세션을 끝낸다. 네트워크 오류, 타임아웃(8초), `5xx`, `429`는 **재시도 가능**으로 로그인 상태를 유지하고 0.5·2·4·8·16·32초(±20% 지터, 첫 요청 시각 + 115초 안에서 종료) 간격으로 다시 시도한다. 그래도 실패하면 현재 화면 위 재로그인 대화상자를 띄우며 보낼 큐와 입력 내용은 유지한다.
+
+## 제한값
+
+| 대상                                   | 제한                                                                                                          |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| 입력                                   | username 3–32 ASCII letters/digits/underscore/hyphen; password 12–128 chars; room name 1–80; message 1–4000   |
+| `message:send`                         | 사용자별 토큰 버킷: 용량(버스트) 10, 초당 5개 보충. 비면 ack `RATE_LIMITED` + `retryAfterMs`(최대 200ms)     |
+| `POST /api/rooms`                      | 사용자별 시간당 10건                                                                                          |
+| `POST /api/auth/register`              | 주소(IP)별 시간당 5건                                                                                         |
+| `POST /api/auth/refresh`               | 세션 계열별 분당 10건(쿠키 없음/미상은 주소별)                                                                |
+| `POST /api/auth/login`                 | `username:IP`별 분당 5건 + 계정별 15분 20회 실패 뒤 지연(1초부터 2배, 최대 15분; 지연 중에는 올바른 비밀번호도 429) |
+| argon2 연산                            | 동시 2건(FIFO 대기)                                                                                           |
+| 메시지 조회 페이지                     | 기본 30건(`cursor`), 시퀀스 윈도우는 `limit` 1–100(기본 100)                                                  |
+| 멱등 키(`MessageSendKey`) 보존         | 7일(시작 시와 1시간마다 정리)                                                                                 |
+
+모든 `429`에 `Retry-After`(초)가 붙고 CORS가 이를 노출한다. 서버가 리버스 프록시 뒤에 있으면 "주소"는 프록시 주소다(신뢰 프록시 헤더 해석은 아직 없다). 제한 저장소는 프로세스 메모리다.
+
+## 메시지 순번과 조회
+
+`Room.lastSeq`와 `Message.seq`(방 안에서 1부터 증가, 저장 트랜잭션에서 부여)가 모든 메시지 응답과 이벤트의 `seq` 필드다. 기존 메시지는 마이그레이션에서 방별 `(createdAt, id)` 순서로 채워졌다.
+
+`GET /api/rooms/:id/messages`는 쿼리에 따라 두 형식이다.
+
+- 쿼리 없음 또는 `cursor`: `{ messages (createdAt 내림차순), nextCursor }`, 30건.
+- `afterSeq`·`beforeSeq`·`limit` 중 하나라도 있으면 `{ messages (seq 오름차순), hasMore }`. `afterSeq=n`은 `n`보다 큰 가장 오래된 `limit`건, `beforeSeq=n`은 `n`보다 작은 최신 `limit`건, `limit`만 주면 최신 `limit`건. `afterSeq`와 `beforeSeq`를 함께 주거나 `cursor`와 섞으면 400 `INVALID_INPUT`. 방 멤버만 조회할 수 있다(403/404 규칙 동일).
+
+## Socket.IO
+
+핸드셰이크는 `auth: { token }`(액세스 JWT). 서버가 정하는 방은 `user:<id>`, `session:<familyId>`, `conversation:<roomId>`다. CORS·소켓 허용 출처는 `CORS_ORIGINS`.
+
+| 이벤트                | 방향            | 페이로드 / ack                                                                                                                                                  |
+| --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message:send`        | 클라이언트→서버 | `{ roomId, text, clientId? }` → ack `ChatMessage` 또는 `{ error: { code, message, retryAfterMs? } }`. 저장한 뒤 `message:new`를 방에 보낸다.                     |
+| `message:new`         | 서버→클라이언트 | `ChatMessage`                                                                                                                                                   |
+| `sync:heads`          | 클라이언트→서버 | 인자 없음 → ack `{ rooms: [{ roomId, lastSeq }] }`(사용자가 속한 방 전부, 쿼리 1회) 또는 `{ error: { code: "SESSION_SETUP_PENDING" \| "INTERNAL_ERROR", message } }` |
+
+`ChatMessage`: `{ id, roomId, senderId, text, seq, createdAt, sender: { id, username }, clientId? }`. `clientId`는 `message:send` ack와 `message:new`에만 실린다.
+
+**멱등 전송.** `clientId`(UUID, 아니면 `INVALID_INPUT`)가 있으면 같은 `(senderId, clientId)`를 7일 동안 같은 메시지 행으로 수렴시킨다. 같은 요청(같은 방, 같은 내용)의 두 번째 전송은 새 행을 만들지 않고 기존 행으로 ack하며 그 행을 **저장된 방**으로 다시 브로드캐스트한다. 같은 `clientId`를 다른 방이나 다른 내용으로 보내면 저장·브로드캐스트·`lastSeq` 증가 없이 ack `CLIENT_ID_CONFLICT`다. `clientId`가 없는 전송도 허용한다(하위 호환). 브로드캐스트에서 예외가 나도 ack는 보내고 서버 로그에 남긴다.
+
+**수신 누락 복구.** 클라이언트는 방마다 마지막 `seq`를 기억한다. `message:new`의 `seq`가 기대값보다 크면 `GET …/messages?afterSeq=<마지막 seq>`로 빈 구간을 채운다. 뒤따르는 메시지가 없어도 연결되어 있고 문서가 보이는 동안 30초마다 `sync:heads`를 보내 `lastSeq`가 로컬보다 크면 같은 조회로 채운다. 숨겨진 동안은 보내지 않고, 다시 보이는 순간·연결·재연결 때 1회 보낸다.
+
+**연결 수명.** 서버는 액세스 토큰이 만료되면 연결을 끊는다. 클라이언트는 `connect_error`가 `unauthorized`이면 refresh 후 새 토큰으로 다시 연결한다. 로그아웃·계열 폐기도 `session:<familyId>`의 소켓을 끊는다.
+
+## 응답 헤더
+
+모든 API 응답(성공·오류)에 `Reporting-Endpoints: csp-endpoint="/api/csp-report"`와 함께 `Strict-Transport-Security: max-age=<HSTS_MAX_AGE>`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: cross-origin`, `X-Frame-Options: DENY`, CSP(`default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; report-uri /api/csp-report; report-to csp-endpoint`)가 붙는다. `CSP_MODE=report-only`(기본)에서는 `Content-Security-Policy: frame-ancestors 'none'`(브라우저가 Report-Only의 `frame-ancestors`를 무시하므로 별도 강제)과 `Content-Security-Policy-Report-Only`(나머지 지시어)를 보내고, `enforce`에서는 `Content-Security-Policy` 하나로 합친다. 웹 문서의 헤더는 웹 빌드가 `dist/_headers`와 `dist/security-headers.json`으로 만든다(README 참고).

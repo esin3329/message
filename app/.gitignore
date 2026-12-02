@@ -9,3 +9,5 @@ node_modules/
 *.tsbuildinfo
 coverage/
 .lighthouseci/
+test-results/
+playwright-report/

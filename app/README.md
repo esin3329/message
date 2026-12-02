@@ -8,6 +8,8 @@
 - 공개 방 목록을 보고 방을 만들거나 참여한다. 방을 만든 사람은 그 방의 멤버가 된다.
 - 참여한 방에서 메시지를 보낸다. 상대의 메시지는 새로고침 없이 도착한다.
 - 긴 대화는 위로 스크롤하면 과거 이력을 이어서 불러온다.
+- Enter로 전송하고 Shift+Enter로 줄바꿈한다(한글 조합 중 Enter는 무시, 터치 기기는 줄바꿈). 전송 중인 메시지는 즉시 목록에 보이고, 실패하면 다시 보내거나 삭제할 수 있다. 같은 메시지를 다시 보내도 중복 저장되지 않는다.
+- 여러 탭을 열어도, 탭을 오래 두었다가 돌아와도, 일시적인 네트워크 장애가 있어도 로그아웃되지 않는다.
 
 라우트와 소켓 이벤트 형식은 [`apps/api/api-spec.md`](apps/api/api-spec.md)에 있다.
 
@@ -18,7 +20,7 @@
 | `apps/web` | React, Vite | http://localhost:5173 |
 | `apps/api` | Hono, Prisma, SQLite, Socket.IO | http://localhost:3000 |
 
-개발 중에는 두 주소 모두 `localhost`를 쓴다. `127.0.0.1`과 섞으면 쿠키 저장소가 갈라진다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
+개발 중에는 `localhost`를 쓴다. 웹 개발 서버(`dev`, `preview`)가 `/api`와 `/socket.io`를 API로 프록시하므로 브라우저는 http://localhost:5173 한 출처만 본다. 웹을 API와 다른 출처에 배포하려면 빌드 때 `VITE_API_ORIGIN`(예: `https://api.example.com`)을 주고 API의 `CORS_ORIGINS`에 웹 출처를 넣는다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
 
 ## 필요한 것
 
@@ -51,14 +53,24 @@ Copy-Item apps\api\.env.example apps\api\.env
 cp apps/api/.env.example apps/api/.env
 ```
 
-`apps/api/.env`에서 두 값만 맞춘다.
+`apps/api/.env`에서 세 값을 맞춘다.
 
 | 변수 | 설정 |
 | --- | --- |
 | `DATABASE_URL` | `apps/api/dev.db`를 가리키는 절대 `file:` URL. 이 체크아웃은 `file:C:/project/message/app/apps/api/dev.db` |
 | `JWT_SECRET` | 32바이트 이상의 난수. 예제 문구를 그대로 두지 않는다. |
+| `REFRESH_DERIVE_KEY` | 32바이트 이상의 난수. `JWT_SECRET`과 다른 값. refresh 유예 구간의 후속 토큰 계산에 쓴다. |
 
-`JWT_ISSUER`는 `message-api`, `JWT_AUDIENCE`는 `message-web`, `PORT`는 `3000`이다. Prisma와 API 런타임은 같은 `DATABASE_URL`을 읽는다.
+`JWT_ISSUER`는 `message-api`, `JWT_AUDIENCE`는 `message-web`, `PORT`는 `3000`이다. Prisma와 API 런타임은 같은 `DATABASE_URL`을 읽는다. `DATABASE_URL`은 `file:` URL이면 어떤 경로든 되고, `dev.db`가 아니면 개발 모드에서 경고만 낸다.
+
+선택 변수(zod 스키마는 `apps/api/src/lib/env.ts`):
+
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `CORS_ORIGINS` | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
+| `COOKIE_SECURE` | `true` | HTTPS가 아닌 `localhost` 외 호스트에서는 `false` |
+| `CSP_MODE` | `report-only` | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`) |
+| `HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` max-age(초) |
 
 ### 3. 데이터베이스
 
@@ -104,10 +116,22 @@ corepack pnpm --filter @repo/api start
 | --- | --- |
 | API와 웹을 함께 실행 | `corepack pnpm dev` |
 | 웹과 API를 빌드 | `corepack pnpm build` |
-| 테스트 | `corepack pnpm test` |
+| 테스트 | `corepack pnpm test` (API 통합 테스트는 `os.tmpdir()` 아래 임시 SQLite를 만들어 쓰고 `dev.db`는 건드리지 않는다) |
+| CI 순서대로 전체 검증 | `corepack pnpm run ci` (정적 → 단위 → 기존 통합 → 신규 통합 → 소켓 경합 → E2E). 앞 단계가 실패하면 뒤 단계는 돌지 않고, 끝나면 `dev.db`가 바뀌지 않았는지 확인한다. |
+| E2E만 실행 | `corepack pnpm test:e2e` |
 | 린트 | `corepack pnpm lint` |
 | 포맷 검사 | `corepack pnpm format:check` |
 | 시드만 다시 실행 | `corepack pnpm --filter @repo/api db:seed` |
+
+## E2E
+
+`apps/e2e`의 Playwright 시나리오는 임시 SQLite(`os.tmpdir()/moa-e2e-<uuid>`)와 API(3100), 웹 프리뷰(5273)를 직접 띄워 두 브라우저 컨텍스트로 돈다. 개발 중인 `dev.db`와 3000/5173 서버는 건드리지 않는다. 웹은 `CSP_MODE=enforce`로 빌드해 CSP 위반이 실제로 차단되는 상태에서 검증한다. 가입은 실행당 5건(가입 한도)에 맞춰 계정을 나눠 쓴다.
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `E2E_BROWSER_PATH` | 쓸 Chromium 계열 실행 파일. 없으면 puppeteer 캐시의 Chrome, 시스템 Chrome/Edge 순으로 찾는다. |
+| `E2E_API_PORT`, `E2E_WEB_PORT` | 기본 3100, 5273. 이미 쓰는 포트면 다른 서버를 재사용하지 않고 중단한다. |
+| `E2E_SERVER_LOG` | `1`이면 서버 출력을 stderr로 흘린다. |
 
 ## 두 브라우저로 확인
 
@@ -118,9 +142,22 @@ Chrome 프로필을 나눠 http://localhost:5173 을 각각 연다. 같은 프�
 3. B가 메시지를 보낸다. 저장된 메시지가 B의 목록에 보이고, A에도 바로 도착해야 한다.
 4. A를 새로고침한다. 로그인이 유지되고, 방에 다시 연결되며, B의 메시지가 이력에 남아 있어야 한다.
 5. 그 방에 가입하지 않은 계정으로 이력을 요청하면 `403 ROOM_FORBIDDEN`이다. 소켓 `message:send`도 같은 코드로 거절된다. 가입은 `POST /api/rooms/:id/members/me`만 처리한다.
-6. 로그인한 뒤 `POST /api/auth/refresh`를 한 번 호출하면 새 액세스 토큰과 교체된 refresh 쿠키가 온다. 방금 사용한 refresh 쿠키를 다시 보내면 `401 INVALID_SESSION`이다. 교체된 쿠키도 그 세션 계열이 폐기된 뒤 `401`이어야 한다.
+6. 로그인한 뒤 `POST /api/auth/refresh`를 한 번 호출하면 새 액세스 토큰과 교체된 refresh 쿠키가 온다. 방금 사용한 refresh 쿠키를 120초 안에 다시 보내면 같은 교체 쿠키와 새 액세스 토큰을 돌려준다(여러 탭·응답 유실 복구). 120초가 지난 뒤 다시 보내면 `401 SESSION_REUSED`이고 그 세션 계열이 폐기되어 교체된 쿠키도 `401`이다.
 7. 로그아웃 응답은 `204`이고, 그 브라우저의 인증 소켓은 닫힌다. 만료되었거나 위조된 Bearer와 소켓 핸드셰이크는 거절된다.
 8. 메시지가 많은 방에서 위로 스크롤하면 과거 이력이 앞에 붙는다. 읽는 중에 새 메시지가 와도 현재 스크롤 위치는 유지된다. 목록은 가장 최신 메시지에서 시작하고, 화면 밖 알림은 새 메시지 한 건만 읽는다.
+9. 같은 프로필에서 탭을 둘 이상 열고 동시에 새로고침해도 모든 탭이 로그인 상태를 유지한다. 한 탭에서 로그아웃하면 다른 탭도 로그인 화면으로 간다.
+10. 개발자 도구에서 오프라인으로 바꾼 뒤 메시지를 보내면 "전송 중"으로 남고, 온라인으로 돌아오면 자동으로 전송되어 상대에게 한 번만 도착한다. 한글 입력 중 Enter(Chrome·Safari)는 전송되지 않고, 조합이 끝난 뒤 Enter가 전송한다.
+11. 화면을 옮길 때마다 탭 제목이 바뀌고 포커스가 화면 제목으로 이동한다. 운영체제의 "동작 줄이기"를 켜면 전환 애니메이션이 사라진다.
+
+## 배포 메모
+
+- 웹 빌드는 `dist/_headers`(Netlify·Cloudflare Pages 형식)와 `dist/security-headers.json`(프레임워크 중립)에 보안 헤더를 쓴다. 정적 호스트가 이 헤더를 응답에 붙여야 한다. `vite preview`는 같은 헤더를 직접 응답하고 `vite dev`에는 CSP가 없다.
+- CSP는 `CSP_MODE=report-only`(기본)로 먼저 배포해 위반이 없는지 7일 확인한 뒤 `CSP_MODE=enforce`로 **웹을 다시 빌드**하고 API도 같은 값으로 재배포한다. 정책의 해시는 `index.html`에서 계산하므로 `index.html`(테마 스크립트)을 고치면 반드시 다시 빌드한다. 웹 빌드는 `CSP_MODE`, `HSTS_MAX_AGE`, `VITE_API_ORIGIN`을 읽는다.
+- 웹 문서 정책의 `connect-src`는 같은 출처 배포에서 `'self'`만 둔다(CSP3는 같은 호스트의 ws/wss를 포함; 이를 구현하지 않은 구형 브라우저에서는 `VITE_API_ORIGIN`으로 명시 출처 배포). 엔트리 로더는 `#root` 뒤 `</body>` 직전에 삽입된다.
+- CSP 위반은 `POST /api/csp-report`가 받아 API stdout에 `{"event":"csp-violation",…}` 한 줄로 남긴다. Report-Only 7일 동안 `disposition:"report"` 줄 중 앱 자체 리소스(확장 프로그램 제외)가 0건인지 센 뒤 `CSP_MODE=enforce`로 웹을 다시 빌드하고 API를 재시작한다.
+- `/embed/*`는 외부 사이트 임베드용으로 예약만 해 두었고 지금은 메인 앱과 같이 `frame-ancestors 'none'`이다.
+- 서버 상태(refresh 폐기 레지스트리, 레이트 리밋 저장소, Socket.IO 방, 메시지 멱등 키 정리 타이머)는 프로세스 메모리에 있으므로 인스턴스는 한 개만 띄운다.
+- 리버스 프록시 뒤에서는 주소별 제한(가입, 로그인)이 프록시 주소 단위로 집계된다.
 
 ## Lighthouse
 

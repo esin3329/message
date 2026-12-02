@@ -1,0 +1,28 @@
+.relogin-dialog {
+  width: min(26rem, calc(100vw - 2rem));
+  padding: var(--space-6);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  color: var(--color-fg);
+  box-shadow: var(--shadow-sm);
+}
+.relogin-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.relogin-dialog h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-lg);
+}
+.relogin-dialog > p {
+  margin: 0;
+  color: var(--color-fg-muted);
+  font-size: var(--font-size-sm);
+}
+.relogin-logout {
+  min-height: 2.5rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-fg-muted);
+  text-decoration: underline;
+}
