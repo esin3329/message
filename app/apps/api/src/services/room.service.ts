@@ -203,8 +203,23 @@ function isUniqueConflict(error: unknown): boolean {
   );
 }
 
+// Thrown when a clientId that already identifies a stored message is reused for another room or
+// another text. The stored row must not be answered for a different request.
+export class ClientIdConflictError extends Error {}
+
+// A replay is only a replay of the same request: same room and same (trimmed) text.
+function replayOf(
+  existing: RoomMessage,
+  request: { roomId: string; text: string },
+): StoredMessage {
+  if (existing.roomId !== request.roomId || existing.text !== request.text)
+    throw new ClientIdConflictError();
+  return { message: existing, replayed: true };
+}
+
 // Saves a message and, in the same transaction, its idempotency key and its per-room sequence.
-// A repeated (senderId, clientId) returns the stored row with replayed=true instead of writing.
+// A repeated (senderId, clientId) returns the stored row with replayed=true instead of writing,
+// or throws ClientIdConflictError when the repeat differs in room or text.
 // beforeWrite runs inside the transaction so callers can veto the write (revoked session).
 export async function saveMessage(
   input: {
@@ -221,7 +236,7 @@ export async function saveMessage(
       await beforeWrite(tx);
       if (clientId) {
         const existing = await findSentMessage(tx, senderId, clientId);
-        if (existing) return { message: existing, replayed: true };
+        if (existing) return replayOf(existing, input);
       }
       const room = await tx.room.update({
         where: { id: roomId },
@@ -244,7 +259,7 @@ export async function saveMessage(
     if (!clientId || !isUniqueConflict(error)) throw error;
     const existing = await findSentMessage(prisma, senderId, clientId);
     if (!existing) throw error;
-    return { message: existing, replayed: true };
+    return replayOf(existing, input);
   }
 }
 

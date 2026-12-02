@@ -228,6 +228,44 @@ describe("send queue (B1)", () => {
     });
   });
 
+  it("fails a CLIENT_ID_CONFLICT without resending, and retry sends the text under a new clientId", () => {
+    const id = enqueueMessage({
+      roomId: "room-1",
+      userId: "user-1",
+      text: "a",
+    });
+    sent[0]?.done({
+      kind: "error",
+      code: "CLIENT_ID_CONFLICT",
+      message: "같은 메시지 식별자가 이미 사용되었습니다",
+    });
+    vi.advanceTimersByTime(60_000);
+    expect(sent).toHaveLength(1);
+    expect(status(id)).toMatchObject({
+      status: "failed",
+      error: "같은 메시지 식별자가 이미 사용되었습니다",
+    });
+    retryQueued(id);
+    expect(status(id)).toBeUndefined();
+    expect(sent).toHaveLength(2);
+    const fresh = sent[1]!.payload.clientId;
+    expect(fresh).not.toBe(id);
+    expect(sent[1]!.payload.text).toBe("a");
+    expect(status(fresh)?.status).toBe("sending");
+    sent[1]?.done({ kind: "ok", message: stored(fresh, 2) });
+    expect(status(fresh)?.status).toBe("sent");
+  });
+
+  it("does not attach a live message of another room to a queued entry with the same clientId", () => {
+    const id = enqueueMessage({
+      roomId: "room-2",
+      userId: "user-1",
+      text: "a",
+    });
+    resolveQueuedFromLive(stored(id, 3));
+    expect(status(id)?.status).toBe("sending");
+  });
+
   it("does not let a failed message block later ones", () => {
     const first = enqueueMessage({
       roomId: "room-1",

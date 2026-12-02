@@ -21,6 +21,8 @@ export type QueuedMessage = {
   // sent: the stored row. It stays in the queue until the message list shows it, so the bubble
   // never disappears between the ack and the list update.
   message?: ChatMessage;
+  // failed: the clientId is burnt (CLIENT_ID_CONFLICT); a retry must use a new one.
+  freshClientId?: boolean;
 };
 export type SendOutcome =
   | { kind: "ok"; message: ChatMessage }
@@ -164,6 +166,16 @@ function handleOutcome(clientId: string, outcome: SendOutcome): void {
     });
     return;
   }
+  if (outcome.code === "CLIENT_ID_CONFLICT") {
+    // The server would answer the same clientId with the same conflict, so there is no automatic
+    // resend; "다시 보내기" sends the text again under a fresh clientId.
+    patch(clientId, {
+      status: "failed",
+      error: outcome.message,
+      freshClientId: true,
+    });
+    return;
+  }
   patch(clientId, { status: "failed", error: outcome.message });
 }
 
@@ -242,7 +254,13 @@ export function retryQueued(clientId: string): void {
   if (!item || item.status !== "failed") return;
   retryAt.delete(clientId);
   attempts.delete(clientId);
-  patch(clientId, { status: "sending", error: undefined, notice: undefined });
+  patch(clientId, {
+    clientId: item.freshClientId ? newClientId() : clientId,
+    status: "sending",
+    error: undefined,
+    notice: undefined,
+    freshClientId: undefined,
+  });
   pump();
 }
 
@@ -299,7 +317,12 @@ export function resolveQueuedFromLive(message: ChatMessage): void {
   const item = state.items.find(
     (candidate) => candidate.clientId === message.clientId,
   );
-  if (!item || item.status === "sent" || item.userId !== message.senderId)
+  if (
+    !item ||
+    item.status === "sent" ||
+    item.userId !== message.senderId ||
+    item.roomId !== message.roomId
+  )
     return;
   confirm(item.clientId, message);
 }

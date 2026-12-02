@@ -32,6 +32,11 @@ import {
   type TestUser,
 } from "./testing/harness.js";
 
+// Negative checks ("nothing was broadcast") cannot await an event that never happens; the
+// broadcast runs on the server's real timers, so a short real wait is the only way to observe it.
+const quiet = (): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, 150));
+
 // B1: idempotent send, per-room seq, and the broadcast-failure contract.
 describe("message send idempotency (B1)", () => {
   let realtime: TestRealtime;
@@ -112,6 +117,99 @@ describe("message send idempotency (B1)", () => {
     expect(fromBob.id).not.toBe(fromAlice.id);
   });
 
+  it("replays a padded text as the same message (the stored text is trimmed)", async () => {
+    const clientId = randomUUID();
+    const first = expectMessage(
+      await sendMessage(aliceSocket, { roomId, text: "  padded  ", clientId }),
+    );
+    const again = expectMessage(
+      await sendMessage(aliceSocket, { roomId, text: "padded", clientId }),
+    );
+    expect(again.id).toBe(first.id);
+  });
+
+  it("answers CLIENT_ID_CONFLICT when a clientId is reused in another room and leaks nothing to it", async () => {
+    const carol = await registerUser("carol");
+    const otherRoom = await createRoom(alice);
+    await joinRoom(carol, otherRoom);
+    const carolSocket = await connectReady(realtime.url, carol);
+    const carolLive = collectLive(carolSocket);
+    try {
+      const clientId = randomUUID();
+      const original = expectMessage(
+        await sendMessage(aliceSocket, {
+          roomId,
+          text: "room A only",
+          clientId,
+        }),
+      );
+      const reused = await sendMessage(aliceSocket, {
+        roomId: otherRoom,
+        text: "room A only",
+        clientId,
+      });
+      expect(reused).toMatchObject({ error: { code: "CLIENT_ID_CONFLICT" } });
+      await quiet();
+      // Room B's member saw nothing, and nothing was stored in room B.
+      expect(carolLive).toHaveLength(0);
+      expect(await prisma.message.count({ where: { roomId: otherRoom } })).toBe(
+        0,
+      );
+      expect(
+        (await prisma.room.findUniqueOrThrow({ where: { id: otherRoom } }))
+          .lastSeq,
+      ).toBe(0);
+      // The original send still replays normally.
+      const replay = expectMessage(
+        await sendMessage(aliceSocket, {
+          roomId,
+          text: "room A only",
+          clientId,
+        }),
+      );
+      expect(replay.id).toBe(original.id);
+    } finally {
+      carolSocket.disconnect();
+    }
+  });
+
+  it("answers CLIENT_ID_CONFLICT when a clientId is reused with another text", async () => {
+    const clientId = randomUUID();
+    const original = expectMessage(
+      await sendMessage(aliceSocket, { roomId, text: "first text", clientId }),
+    );
+    await waitFor(() => liveOf("first text").length === 1);
+    const changed = await sendMessage(aliceSocket, {
+      roomId,
+      text: "second text",
+      clientId,
+    });
+    expect(changed).toMatchObject({ error: { code: "CLIENT_ID_CONFLICT" } });
+    await quiet();
+    // Nothing was stored or broadcast for the rejected send, and the stored row is unchanged.
+    expect(
+      await prisma.message.count({ where: { roomId, text: "second text" } }),
+    ).toBe(0);
+    expect(liveOf("second text")).toHaveLength(0);
+    expect(liveOf("first text")).toHaveLength(1);
+    const stored = await prisma.message.findUniqueOrThrow({
+      where: { id: original.id },
+    });
+    expect(stored.text).toBe("first text");
+  });
+
+  it("raises P2002 from the real database for a duplicate send key", async () => {
+    // saveMessage's fallback for concurrent same-clientId sends relies on this error code.
+    const clientId = randomUUID();
+    const data = { senderId: alice.user.id, clientId, messageId: "m-dup" };
+    await prisma.messageSendKey.create({ data });
+    const duplicate = await prisma.messageSendKey
+      .create({ data })
+      .catch((error: unknown) => error);
+    expect(duplicate).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    expect(duplicate).toMatchObject({ code: "P2002" });
+  });
+
   it("assigns consecutive seq per room and still accepts sends without clientId", async () => {
     const other = await createRoom(alice);
     const a = expectMessage(
@@ -170,10 +268,85 @@ describe("message send idempotency (B1)", () => {
       );
     }) as typeof prisma.$transaction);
     const second = expectMessage(
-      await sendMessage(aliceSocket, { roomId, text: "loser", clientId }),
+      await sendMessage(aliceSocket, { roomId, text: "winner", clientId }),
     );
     expect(second.id).toBe(first.id);
     expect(second.text).toBe("winner");
+  });
+
+  it("applies the room/text check to the row it converges on after a unique-key conflict", async () => {
+    const clientId = randomUUID();
+    expectMessage(
+      await sendMessage(aliceSocket, { roomId, text: "winner", clientId }),
+    );
+    const real = prisma.$transaction.bind(prisma);
+    let injected = false;
+    vi.spyOn(prisma, "$transaction").mockImplementation(((
+      ...args: Parameters<typeof real>
+    ) => {
+      if (injected) return real(...args);
+      injected = true;
+      return Promise.reject(
+        new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
+          code: "P2002",
+          clientVersion: "test",
+        }),
+      );
+    }) as typeof prisma.$transaction);
+    expect(
+      await sendMessage(aliceSocket, { roomId, text: "loser", clientId }),
+    ).toMatchObject({ error: { code: "CLIENT_ID_CONFLICT" } });
+  });
+
+  // The SQLite adapter serializes transactions, so the unique-key fallback above is reached
+  // only through the mock. These tests drive genuinely concurrent sends over separate
+  // connections and assert the outcome the fallback exists to guarantee.
+  it("converges concurrent sends of one clientId from different connections on one row", async () => {
+    const second = await connectReady(realtime.url, alice);
+    try {
+      const clientId = randomUUID();
+      const sockets = [aliceSocket, second];
+      const results = await Promise.all(
+        Array.from({ length: 12 }, (_, n) =>
+          sendMessage(sockets[n % 2]!, { roomId, text: "parallel", clientId }),
+        ),
+      );
+      const ids = new Set(results.map((result) => expectMessage(result).id));
+      expect(ids.size).toBe(1);
+      expect(
+        await prisma.message.count({ where: { roomId, text: "parallel" } }),
+      ).toBe(1);
+    } finally {
+      second.disconnect();
+    }
+  });
+
+  it("lets exactly one of concurrent sends that reuse a clientId with different text win", async () => {
+    const second = await connectReady(realtime.url, alice);
+    try {
+      const clientId = randomUUID();
+      const sockets = [aliceSocket, second];
+      const texts = ["race a", "race b", "race c", "race d"];
+      const results = await Promise.all(
+        texts.map((text, n) =>
+          sendMessage(sockets[n % 2]!, { roomId, text, clientId }),
+        ),
+      );
+      const stored = await prisma.message.findMany({
+        where: { roomId, text: { in: texts } },
+      });
+      expect(stored).toHaveLength(1);
+      results.forEach((result, n) => {
+        if (texts[n] === stored[0]!.text)
+          expect(expectMessage(result).id).toBe(stored[0]!.id);
+        else
+          expect(result).toMatchObject({
+            error: { code: "CLIENT_ID_CONFLICT" },
+          });
+      });
+    } finally {
+      second.disconnect();
+    }
   });
 
   it("acks and stores the message when the broadcast throws, logging the failure", async () => {
