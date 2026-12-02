@@ -19,6 +19,8 @@ import { ChatInput } from "../components/ChatInput";
 import { MessageBubble } from "../components/MessageBubble";
 import { ThemeToggle } from "../components/Inputs";
 import { useAuth } from "../hooks/AuthContext";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
+import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
 import type { ChatMessage, MessagePage, Room } from "../types";
 
@@ -294,12 +296,23 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     setIsPrepending(false);
   }, [messages, isPrepending]);
 
+  useDocumentTitle(
+    roomQuery.isPending
+      ? "불러오는 중"
+      : room && user
+        ? room.name
+        : "대화방을 찾을 수 없습니다",
+  );
+  const headingRef = useFocusOnMount<HTMLHeadingElement>(!roomQuery.isPending);
+
   if (roomQuery.isPending)
     return <main className="loading-screen">대화방 불러오는 중…</main>;
   if (!room || !user)
     return (
       <main className="loading-screen">
-        <p>대화방을 찾을 수 없습니다.</p>
+        <h1 ref={headingRef} tabIndex={-1}>
+          대화방을 찾을 수 없습니다.
+        </h1>
         <Link to="/rooms">목록으로</Link>
       </main>
     );
@@ -313,7 +326,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         <div className="chat-title">
           <span className="room-mark">#</span>
           <div>
-            <h1>{room.name}</h1>
+            <h1 ref={headingRef} tabIndex={-1}>
+              {room.name}
+            </h1>
             <p>{room._count?.members ?? 0}명이 함께하는 대화</p>
           </div>
         </div>

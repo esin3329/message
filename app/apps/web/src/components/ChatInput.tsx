@@ -1,5 +1,7 @@
 import { useState, type FormEvent, type ReactElement } from "react";
 import { getSocket } from "../socket";
+import { useComposerTextarea } from "../hooks/useComposerTextarea";
+import { MessageLengthHint } from "./MessageLengthHint";
 
 export function ChatInput({
   roomId,
@@ -12,6 +14,7 @@ export function ChatInput({
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState("");
+  const composer = useComposerTextarea(text);
   function submit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     const socket = getSocket();
@@ -64,12 +67,14 @@ export function ChatInput({
       </span>
       <label htmlFor="message-input">메시지 입력</label>
       <textarea
+        {...composer}
         id="message-input"
         value={text}
         onChange={(event) => setText(event.target.value)}
         placeholder="메시지를 입력하세요…"
         rows={1}
       />
+      <MessageLengthHint length={text.length} />
       <button
         type="submit"
         className="send-button"
