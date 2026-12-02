@@ -6,14 +6,33 @@ export const apiUrl = `http://localhost:${apiPort}`;
 export const webUrl = `http://localhost:${webPort}`;
 
 export type Account = { username: string; password: string };
-export type Accounts = { alice: Account; bob: Account };
+
+// Sign-ups are limited per IP (D1: 5 per hour) and a username may log in 5 times per minute, so
+// the run registers a fixed set once and every spec file owns accounts of its own:
+//   alice, bob  messaging.spec.ts (one login each for the file), two-browsers.spec.ts
+//   carol       auth-tabs.spec.ts, auth-expiry.spec.ts
+//   dave        auth-recovery.spec.ts
+//   erin        accessibility.spec.ts, composer.spec.ts, security.spec.ts
+// Count the logins an account makes in a run (UI or REST) and keep them at four or fewer, since
+// D1 allows five per minute and the whole run can fit into one minute.
+export const accountNames = ["alice", "bob", "carol", "dave", "erin"] as const;
+export type AccountName = (typeof accountNames)[number];
+export type Accounts = Record<AccountName, Account>;
 
 // globalSetup registers the accounts once per run and hands them to the workers through the
 // environment, so a worker restart after a failed test never registers (and counts) again.
 const accountsVariable = "E2E_ACCOUNTS";
+const databaseVariable = "E2E_DATABASE_FILE";
 
-export function publishAccounts(accounts: Accounts): void {
+export function publishRun(accounts: Accounts, databaseFile: string): void {
   process.env[accountsVariable] = JSON.stringify(accounts);
+  process.env[databaseVariable] = databaseFile;
+}
+
+export function databaseFile(): string {
+  const file = process.env[databaseVariable];
+  if (!file) throw new Error(`${databaseVariable} is missing`);
+  return file;
 }
 
 function isAccount(value: unknown): value is Account {
@@ -32,14 +51,15 @@ export function readAccounts(): Accounts {
   if (!raw)
     throw new Error(`${accountsVariable} is missing: globalSetup did not run`);
   const parsed: unknown = JSON.parse(raw);
-  if (
-    typeof parsed === "object" &&
-    parsed !== null &&
-    "alice" in parsed &&
-    isAccount(parsed.alice) &&
-    "bob" in parsed &&
-    isAccount(parsed.bob)
-  )
-    return { alice: parsed.alice, bob: parsed.bob };
-  throw new Error(`${accountsVariable} is malformed`);
+  const accounts: Partial<Accounts> = {};
+  for (const name of accountNames) {
+    const value: unknown =
+      typeof parsed === "object" && parsed !== null
+        ? Reflect.get(parsed, name)
+        : undefined;
+    if (!isAccount(value))
+      throw new Error(`${accountsVariable} has no account "${name}"`);
+    accounts[name] = value;
+  }
+  return accounts as Accounts;
 }

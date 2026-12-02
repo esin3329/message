@@ -1,39 +1,15 @@
-import {
-  expect,
-  type Locator,
-  type Page,
-  type WebSocket,
-} from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import type { Account } from "./env.js";
 
 // Every helper here encodes one user-visible step. Scenarios compose these, so a UI change (for
 // example Enter-to-send instead of the send button) is fixed in one place.
 
-const liveSockets = new WeakMap<Page, Set<WebSocket>>();
-
-/** Must run before the first navigation so the page's WebSocket opens are observed. */
-export function trackRealtime(page: Page): void {
-  const open = new Set<WebSocket>();
-  liveSockets.set(page, open);
-  page.on("websocket", (socket) => {
-    open.add(socket);
-    socket.on("close", () => open.delete(socket));
-  });
-}
-
-/**
- * Waits until the page holds an open Socket.IO WebSocket. The app shows no connection
- * indicator, and a message sent (or expected) before the handshake would be lost or rejected.
- * Resolves again after a reload because closed sockets are dropped from the set.
- */
-export async function waitForRealtime(page: Page): Promise<void> {
-  const open = liveSockets.get(page);
-  if (!open)
-    throw new Error("trackRealtime(page) must be called before navigation");
-  await expect
-    .poll(() => open.size, { message: "Socket.IO WebSocket never opened" })
-    .toBeGreaterThan(0);
-}
+export {
+  trackRealtime,
+  waitForRealtime,
+  waitForRealtimeLoss,
+} from "./socket.js";
+import { waitForRealtime } from "./socket.js";
 
 export async function signIn(page: Page, account: Account): Promise<void> {
   await page.goto("/login");
@@ -74,16 +50,30 @@ export async function joinRoom(page: Page, name: string): Promise<void> {
     .click();
   await expect(page).toHaveURL(/\/rooms\/[^/]+$/);
   await expect(roomHeading(page, name)).toBeVisible();
-  await expect(page.getByLabel("메시지 입력")).toBeVisible();
+  await expect(page.getByLabel(composerLabel)).toBeVisible();
 }
 
+export const composerLabel = "메시지 입력";
+
 /**
- * Sends a message and waits for the server acknowledgement (the composer clears only after the
- * ack). The single place that knows how a message is submitted.
+ * Sends a message with Enter (the desktop default, F1) and waits for the server acknowledgement
+ * (the composer clears only after the ack). The single place that knows how a message is
+ * submitted; `sendMessageWithButton` keeps the click path covered.
  */
 export async function sendMessage(page: Page, text: string): Promise<void> {
   await waitForRealtime(page);
-  const input = page.getByLabel("메시지 입력");
+  const input = page.getByLabel(composerLabel);
+  await input.fill(text);
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+}
+
+export async function sendMessageWithButton(
+  page: Page,
+  text: string,
+): Promise<void> {
+  await waitForRealtime(page);
+  const input = page.getByLabel(composerLabel);
   await input.fill(text);
   await page.getByRole("button", { name: "메시지 보내기" }).click();
   await expect(input).toHaveValue("");
@@ -95,4 +85,81 @@ export function messageLocator(page: Page, text: string): Locator {
 
 export async function expectMessage(page: Page, text: string): Promise<void> {
   await expect(messageLocator(page, text)).toHaveCount(1);
+}
+
+/** The message list of the open room, in display order, exactly once each. */
+export async function expectMessages(
+  page: Page,
+  texts: readonly string[],
+): Promise<void> {
+  await expect(page.getByRole("article").locator("p")).toHaveText([...texts]);
+}
+
+/**
+ * Types a message and presses Enter without waiting for a connection: the send queue accepts
+ * it at once and delivers it later (B1).
+ */
+export async function queueMessage(page: Page, text: string): Promise<void> {
+  const input = page.getByLabel(composerLabel);
+  await input.fill(text);
+  await input.press("Enter");
+  await expect(input).toHaveValue("");
+}
+
+/** Leaves the open room through the back link and waits for the room list. */
+export async function backToRoomList(page: Page): Promise<void> {
+  await page.getByRole("link", { name: "대화방 목록으로" }).click();
+  await expect(page).toHaveURL(/\/rooms$/);
+  await expect(
+    page.getByRole("heading", { name: "공개 대화방" }),
+  ).toBeVisible();
+}
+
+/** Clicks "열기" on a room you already belong to; the room page loads the list again. */
+export async function clickOpenRoom(page: Page, name: string): Promise<void> {
+  await page
+    .locator(".room-row")
+    .filter({ hasText: name })
+    .getByRole("link", { name: "열기" })
+    .click();
+}
+
+export async function openRoomFromList(
+  page: Page,
+  name: string,
+): Promise<void> {
+  await clickOpenRoom(page, name);
+  await expect(page).toHaveURL(/\/rooms\/[^/]+$/);
+  await expect(roomHeading(page, name)).toBeVisible();
+}
+
+/** Presses the theme button once and waits for the document to switch to `expected`. */
+export async function toggleTheme(
+  page: Page,
+  expected: "system" | "light" | "dark",
+): Promise<void> {
+  await page.getByRole("button", { name: /^테마:/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", expected);
+}
+
+/**
+ * Scrolls the message list to the top until older pages have been loaded and `text` is
+ * rendered (the list prepends history when it reaches the top).
+ */
+export async function loadHistoryUntilVisible(
+  page: Page,
+  text: string,
+): Promise<void> {
+  const scroller = page.locator('[data-testid="virtuoso-scroller"]');
+  await expect
+    .poll(
+      async () => {
+        await scroller.evaluate((element) => {
+          element.scrollTop = 0;
+        });
+        return messageLocator(page, text).count();
+      },
+      { message: `history never reached "${text}"` },
+    )
+    .toBe(1);
 }

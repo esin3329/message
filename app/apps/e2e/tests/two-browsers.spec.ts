@@ -18,6 +18,7 @@ test("A가 만든 방에 B가 참여해 보낸 메시지가 A에 실시간으로
 }) => {
   const roomName = uniqueName("e2e-room");
   const first = uniqueName("hello-from-bob");
+  const second = uniqueName("after-reload");
   const alice = await openSession();
   const bob = await openSession();
 
@@ -40,6 +41,9 @@ test("A가 만든 방에 B가 참여해 보낸 메시지가 A에 실시간으로
   await expect(roomHeading(alice.page, roomName)).toBeVisible();
   await expectMessage(alice.page, first);
   await waitForRealtime(alice.page);
+  await sendMessage(bob.page, second);
+  await expectMessage(alice.page, second);
+  await expectMessage(alice.page, first);
 });
 
 // README 5단계: 가입하지 않은 계정은 이력을 읽을 수 없다.

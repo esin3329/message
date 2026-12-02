@@ -117,7 +117,7 @@ function run(
   return promise;
 }
 
-export type Stack = { stop: () => Promise<void> };
+export type Stack = { databaseFile: string; stop: () => Promise<void> };
 
 // Starts an isolated stack: a temporary SQLite file migrated with the real migrations, the API
 // from source, and the production web build behind `vite preview` (same-origin proxy to the API).
@@ -130,8 +130,10 @@ export async function startStack(): Promise<Stack> {
 
   const directory = join(tmpdir(), `moa-e2e-${randomUUID()}`);
   mkdirSync(directory, { recursive: true });
+  const databaseFile = join(directory, "e2e.db");
   const running: ManagedProcess[] = [];
   const stack: Stack = {
+    databaseFile,
     stop: async () => {
       for (const processInfo of running.reverse()) await stop(processInfo);
       rmSync(directory, {
@@ -146,7 +148,7 @@ export async function startStack(): Promise<Stack> {
     const apiEnvironment = {
       ...process.env,
       NODE_ENV: "test",
-      DATABASE_URL: `file:${join(directory, "e2e.db").replaceAll("\\", "/")}`,
+      DATABASE_URL: `file:${databaseFile.replaceAll("\\", "/")}`,
       JWT_SECRET: "e2e-jwt-secret-with-at-least-32-bytes!!!!",
       JWT_ISSUER: "message-api",
       JWT_AUDIENCE: "message-web",
@@ -154,7 +156,8 @@ export async function startStack(): Promise<Stack> {
       PORT: String(apiPort),
       CORS_ORIGINS: webUrl,
       COOKIE_SECURE: "true",
-      CSP_MODE: "report-only",
+      // Enforce, not report-only: a violation is only visible in the E2E run when it is blocked.
+      CSP_MODE: "enforce",
     };
     const prismaCli = createRequire(join(apiDirectory, "package.json")).resolve(
       "prisma/build/index.js",
@@ -180,7 +183,7 @@ export async function startStack(): Promise<Stack> {
       "vite build",
       [viteCli, "build", "--outDir", distDirectory, "--emptyOutDir"],
       webDirectory,
-      process.env,
+      { ...process.env, CSP_MODE: "enforce" },
     );
 
     const api = launch("API", ["--import", "tsx/esm", "src/index.ts"], {
