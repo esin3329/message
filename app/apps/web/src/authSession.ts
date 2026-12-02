@@ -34,7 +34,11 @@ export type AuthEvent =
 type ChannelMessage =
   | { type: "token"; session: Session }
   | { type: "login"; user: User; session: Session }
-  | { type: "logout"; reason: EndReason };
+  | { type: "logout"; reason: EndReason }
+  | { type: "doubt" };
+// How long a tab that waited for the refresh lock lets the previous holder's token announcement
+// arrive before it decides to send its own request.
+const peerSettleMs = 100;
 export type ChannelLike = {
   postMessage: (message: ChannelMessage) => void;
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -84,6 +88,7 @@ function toSession(value: unknown): Session | null {
 }
 function toMessage(value: unknown): ChannelMessage | null {
   if (!isRecord(value)) return null;
+  if (value.type === "doubt") return { type: "doubt" };
   if (value.type === "logout")
     return value.reason === "expired" ||
       value.reason === "network" ||
@@ -133,6 +138,10 @@ export function createAuthSession(
   let epoch = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let channel: ChannelLike | undefined | null = null;
+  // A refresh went out whose answer never arrived, in this tab or another one, and nothing has
+  // succeeded since. The refresh token may already be rotated on the server.
+  let inDoubt = false;
+  const tokenWaiters = new Set<() => void>();
 
   const emit = (event: AuthEvent): void => {
     for (const listener of [...listeners]) listener(event);
@@ -163,16 +172,13 @@ export function createAuthSession(
     }, delay);
   }
 
-  function adopt(
-    next: Session,
-    options: { broadcast: boolean; notify: boolean },
-  ): void {
+  function adopt(next: Session, options: { notify: boolean }): void {
     epoch += 1;
     session = next;
     shared = { ...next, receivedAt: deps.now() };
+    inDoubt = false;
     setHealth("ok");
     schedule();
-    if (options.broadcast) announce({ type: "token", session: next });
     if (options.notify) emit({ type: "session", session: next });
   }
 
@@ -182,6 +188,7 @@ export function createAuthSession(
     timer = undefined;
     session = null;
     shared = null;
+    inDoubt = false;
     needsLogin = reason;
     setHealth("ok");
   }
@@ -198,12 +205,19 @@ export function createAuthSession(
   function onPeerMessage(data: unknown): void {
     const message = toMessage(data);
     if (!message) return;
-    if (message.type === "token") {
-      shared = { ...message.session, receivedAt: deps.now() };
-      if (session) adopt(message.session, { broadcast: false, notify: true });
+    if (message.type === "doubt") {
+      inDoubt = true;
+    } else if (message.type === "token") {
+      inDoubt = false;
+      // Messages can arrive late and out of order; only a token that lives longer is newer.
+      if (!shared || message.session.expiresAt > shared.expiresAt)
+        shared = { ...message.session, receivedAt: deps.now() };
+      if (session && message.session.expiresAt > session.expiresAt)
+        adopt(message.session, { notify: true });
+      for (const waiter of [...tokenWaiters]) waiter();
     } else if (message.type === "login") {
       needsLogin = null;
-      adopt(message.session, { broadcast: false, notify: false });
+      adopt(message.session, { notify: false });
       shared = null;
       emit({
         type: "peer-login",
@@ -217,30 +231,54 @@ export function createAuthSession(
     }
   }
 
+  // The server may have rotated the refresh token although no answer arrived. Every tab has to
+  // know that, because a later refusal in any of them is then most likely a consequence of it.
+  function markInDoubt(): void {
+    if (inDoubt) return;
+    inDoubt = true;
+    announce({ type: "doubt" });
+  }
+
+  // Resolves when another tab announces a token, or after a short wait.
+  function peerToken(): Promise<void> {
+    return new Promise((resolve) => {
+      const waiter = (): void => {
+        clearTimeout(giveUp);
+        tokenWaiters.delete(waiter);
+        resolve();
+      };
+      const giveUp = setTimeout(waiter, peerSettleMs);
+      tokenWaiters.add(waiter);
+    });
+  }
+
   // One refresh request, serialized across tabs by the Web Lock. The lock is held until the
   // fetch has settled or its abort has completed, so a response from an older request can never
-  // land after the one that follows it (A1).
+  // land after the one that follows it (A1). What the request learned is shared with the other
+  // tabs before the lock is released.
   async function attempt(requestedAt: number): Promise<Attempt> {
     const run = async (): Promise<Attempt> => {
-      // We may have waited for the lock; the answer of whoever held it reaches us through the
-      // channel as a separate task, so give it one turn to land before deciding.
-      if (deps.now() > requestedAt)
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      // Another tab (or an earlier request of this one) got a fresh token while we waited.
-      if (
+      // Another tab (or an earlier request of this one) got a fresh token since we asked.
+      const reusable = (): Session | null =>
         shared &&
         shared.receivedAt >= requestedAt &&
         shared.expiresAt - deps.now() > refreshLeadMs
-      )
-        return {
-          kind: "ok",
-          session: {
-            accessToken: shared.accessToken,
-            expiresAt: shared.expiresAt,
-          },
-          reused: true,
-        };
-      return send();
+          ? { accessToken: shared.accessToken, expiresAt: shared.expiresAt }
+          : null;
+      // We may have waited for the lock. The holder announces its token through the channel,
+      // whose delivery is not ordered against the lock hand-over, so give it a moment to arrive.
+      if (!reusable() && deps.now() > requestedAt) await peerToken();
+      const fresh = reusable();
+      if (fresh) return { kind: "ok", session: fresh, reused: true };
+      const result = await send();
+      if (result.kind === "ok") {
+        inDoubt = false;
+        shared = { ...result.session, receivedAt: deps.now() };
+        announce({ type: "token", session: result.session });
+      } else if (classifyRefreshFailure(result.failure) === "retryable") {
+        markInDoubt();
+      }
+      return result;
     };
     try {
       return deps.locks
@@ -294,9 +332,11 @@ export function createAuthSession(
   }
 
   function reject(): RefreshResult {
-    // A refusal after the retries ran out may only mean the first request rotated the token
-    // and its response was lost; the screen is kept and a re-login dialog is shown instead.
-    const reason: EndReason = health === "stalled" ? "network" : "expired";
+    // A refusal after a refresh whose answer never arrived (in this tab or another one) may only
+    // mean that request rotated the token and its response was lost: the screen is kept and a
+    // re-login dialog is shown instead of sending the user to the login page.
+    const reason: EndReason =
+      health === "stalled" || inDoubt ? "network" : "expired";
     end(reason, false);
     return { status: "rejected", reason };
   }
@@ -334,10 +374,7 @@ export function createAuthSession(
           const result = await attempt(deps.now());
           if (myEpoch !== epoch) return;
           if (result.kind === "ok") {
-            adopt(result.session, {
-              broadcast: !result.reused,
-              notify: true,
-            });
+            adopt(result.session, { notify: true });
             return;
           }
           if (classifyRefreshFailure(result.failure) === "rejected") {
@@ -361,7 +398,7 @@ export function createAuthSession(
     if (startEpoch !== epoch)
       return session ? { status: "ok", session } : { status: "unavailable" };
     if (result.kind === "ok") {
-      adopt(result.session, { broadcast: !result.reused, notify: true });
+      adopt(result.session, { notify: true });
       return { status: "ok", session: result.session };
     }
     if (classifyRefreshFailure(result.failure) === "rejected") return reject();
@@ -457,7 +494,7 @@ export function createAuthSession(
     // only tokens that arrive from refreshes or from other tabs are shared.
     signIn(user: User, next: Session): void {
       needsLogin = null;
-      adopt(next, { broadcast: false, notify: false });
+      adopt(next, { notify: false });
       shared = null;
       announce({ type: "login", user, session: next });
     },

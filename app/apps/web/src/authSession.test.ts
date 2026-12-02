@@ -14,7 +14,7 @@ const user = { id: "u1", username: "alice" } as User;
 // ---- test doubles -------------------------------------------------------------------------
 
 // BroadcastChannel stand-in: every opened channel hears every other one.
-function createHub(): { open: () => ChannelLike } {
+function createHub(deliveryDelayMs = 0): { open: () => ChannelLike } {
   const members = new Set<ChannelLike>();
   return {
     open() {
@@ -22,10 +22,12 @@ function createHub(): { open: () => ChannelLike } {
         onmessage: null,
         postMessage(message) {
           for (const other of members)
-            if (other !== channel)
-              queueMicrotask(() =>
-                other.onmessage?.({ data: structuredClone(message) }),
-              );
+            if (other !== channel) {
+              const deliver = (): void =>
+                other.onmessage?.({ data: structuredClone(message) });
+              if (deliveryDelayMs > 0) setTimeout(deliver, deliveryDelayMs);
+              else queueMicrotask(deliver);
+            }
         },
         close() {
           members.delete(channel);
@@ -292,7 +294,7 @@ describe("authSession", () => {
       await vi.advanceTimersByTimeAsync(999);
       expect(tabB.calls).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(1); // abort finished, lock released
-      await vi.advanceTimersByTimeAsync(1); // tab B's turn (it first lets channel messages land)
+      await vi.advanceTimersByTimeAsync(100); // tab B's turn (it first lets a late announcement land)
       expect(tabB.calls).toHaveLength(1);
     });
 
@@ -323,6 +325,102 @@ describe("authSession", () => {
       });
       expect(tabB.calls).toHaveLength(0);
       expect(tabB.session.getAccessToken()).toBe("shared-token");
+    });
+
+    it("still reuses the token when the channel delivers it a few macrotasks late", async () => {
+      // Real BroadcastChannel delivery is a separate task, not ordered against the lock hand-over.
+      const shared = { hub: createHub(5), locks: createLocks() };
+      let release: (response: Response) => void = () => undefined;
+      const tabA = setup(
+        () => new Promise<Response>((resolve) => (release = resolve)),
+        shared,
+      );
+      const tabB = setup(async () => tokenResponse("never-requested"), shared);
+      tabA.session.attach();
+      tabB.session.attach();
+      signIn(tabA.session);
+      await vi.advanceTimersByTimeAsync(10); // tab B follows the login
+
+      const refreshA = tabA.session.refresh();
+      const refreshB = tabB.session.refresh();
+      await vi.advanceTimersByTimeAsync(1000);
+      release(tokenResponse("shared-token"));
+      await vi.advanceTimersByTimeAsync(20);
+      await refreshA;
+      const resultB = await refreshB;
+
+      expect(resultB).toMatchObject({
+        status: "ok",
+        session: { accessToken: "shared-token" },
+      });
+      expect(tabB.calls).toHaveLength(0);
+    });
+
+    it("ignores a token that arrives late but expires earlier than the one it already has", async () => {
+      const hub = createHub();
+      const tab = setup(async () => tokenResponse("unused"), {
+        hub,
+        locks: createLocks(),
+      });
+      tab.session.attach();
+      signIn(tab.session, "mine", 60 * second);
+      const other = hub.open();
+      const base = Date.now();
+      other.postMessage({
+        type: "token",
+        session: { accessToken: "newer", expiresAt: base + 900 * second },
+      });
+      other.postMessage({
+        type: "token",
+        session: { accessToken: "older", expiresAt: base + 300 * second },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tab.session.getAccessToken()).toBe("newer");
+    });
+
+    it("a refusal in a second tab after the first tab lost a response is a long outage, not an expiry", async () => {
+      const shared = { hub: createHub(), locks: createLocks() };
+      // Tab A's request reaches the server (which rotates) but its answer never arrives; tab B
+      // then sends the old token with its own, later clock and is refused as reused.
+      const tabA = setup(({ signal }) => hang(signal), shared);
+      const tabB = setup(async () => rejection("SESSION_REUSED"), shared);
+      tabA.session.attach();
+      tabB.session.attach();
+      signIn(tabA.session);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void tabA.session.refresh();
+      await vi.advanceTimersByTimeAsync(8 * second); // A times out: its answer is lost
+      expect(tabA.session.getHealth()).toBe("degraded");
+      await vi.advanceTimersByTimeAsync(300 * second);
+      expect(tabA.session.getHealth()).toBe("stalled");
+
+      const result = await Promise.all([
+        tabB.session.refresh(),
+        vi.advanceTimersByTimeAsync(200),
+      ]).then(([outcome]) => outcome);
+      expect(result).toEqual({ status: "rejected", reason: "network" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ended(tabB.events)).toEqual([
+        { type: "ended", reason: "network", remote: false },
+      ]);
+      expect(ended(tabA.events)).toEqual([
+        { type: "ended", reason: "network", remote: true },
+      ]);
+    });
+
+    it("a refusal with no earlier lost answer in any tab is an expiry for all tabs", async () => {
+      const shared = { hub: createHub(), locks: createLocks() };
+      const tabA = setup(async () => tokenResponse("unused"), shared);
+      const tabB = setup(async () => rejection("SESSION_REUSED"), shared);
+      tabA.session.attach();
+      tabB.session.attach();
+      signIn(tabA.session);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await tabB.session.refresh()).toEqual({
+        status: "rejected",
+        reason: "expired",
+      });
     });
 
     it("tabs on the login page follow a login and a logout elsewhere", async () => {
