@@ -3,7 +3,8 @@
 - **작성일**: 2026년 11월 25일
 - **보완 이력**:
   - 2026년 12월 2일 — 모던 웹 가이드(`web.dev`, `MDN Web Docs`) 공식 문서 근거 보강 및 누락된 중장기 웹 플랫폼 고려 사항 5건 추가
-  - 2026년 12월 2일 — PR #2 감사 리뷰 반영: 세션 폐기 경계·전달 보장·현행 비용 근거 정정, PR #1 멱등성·파티셔닝 정합성 설계, iOS 26/Perspective API 최신화, `persist()` 실패 복구 및 Phase 1 선행 의존·전환 조건·인력 가정 명시
+  - 2026년 12월 2일 — PR #2 1차 감사 리뷰 반영: 세션 폐기 경계·전달 보장·현행 비용 근거 정정, PR #1 멱등성·파티셔닝 정합성 설계, iOS 26/Perspective API 최신화, `persist()` 실패 복구 및 Phase 1 선행 의존·전환 조건·인력 가정 명시
+  - 2026년 12월 2일 — PR #2 재감사 리뷰 반영: 정상 Redis 환경의 Outbox 지연·검증–`emit` 경합을 차단하는 선행 펜싱·`deliverLocal()` 로컬 송신 프로토콜 수립, 마지막 메시지 `emit` 실패의 후속 이벤트 무의존 복구(`MessageOutbox` + 주기적 `lastSeq` 비교) 추가, PR #1 canonical 계약(`MessageSendKey` 7일·`Room.lastSeq`/`Message.seq`·`afterSeq` 커서·대형 공백 기준) 전면 통일, 안정 ID(`cuid()` 유지)·FK 재구축·롤백 7단계 파티션 전환 절차 구체화
 - **연구 범위**: 현행 구현(`README.md`, `app/README.md`, `app/apps/api/api-spec.md` 및 소스 코드)을 기반으로 한 **중장기(3~12개월+) 시장·기술 트렌드, 경쟁 포지셔닝, 확장 아키텍처, 단계별 로드맵** 제안
 - **범위 제외**: 현행 MVP의 단기 결함 보완 및 즉시 개선 사항(별도 담당 트랙 — PR #1 `docs/design-improvement.md`와 선행 의존관계 연계)
 
@@ -21,8 +22,8 @@
    - 국내 오픈채팅(휘발·스팸)과 Discord/Slack(과도한 무게·비용) 사이의 공백을 겨냥한다.
    - 초기 타깃(Beachhead)은 스터디·IT/개발·창작자·행사/컨퍼런스·사이드프로젝트 커뮤니티로 설정하고, 12개월+ 단계에서 웹사이트 임베드 위젯/B2B2C 행사·교육 플랜으로 수익화를 확장한다.
 2. **아키텍처 진화 핵심**:
-   - **DB**: SQLite(`better-sqlite3`) → **PostgreSQL** (`@prisma/adapter-pg` + PgBouncer, Phase 1은 비파티션 단일 테이블로 PR #1 `(senderId, clientId)` 멱등성 제약과 호환 유지 → 대용량 Phase 3에서 별도 `MessageIdempotency` 테이블 분리 + UUIDv7/Range 파티셔닝 전환, `PGroonga` + `pgvector` 하이브리드 검색).
-   - **실시간 확장**: Socket.IO **`@socket.io/redis-streams-adapter`**(단기 재연결 보조) + **DB 기준 증분 재동기화(PR #1 B2)**로 종단 간 누락을 방지하고, 현행 `fetchSockets()` + `IN` 일괄 세션 조회 구조를 **Transactional Outbox + Redis 폐기 레지스트리(장애 시 fail-closed DB 폴백)** 기반 설계로 전환해 수신 차단 경계를 유지하면서 브로드캐스트 API 호출을 $O(1)$로 단순화(실제 소켓 네트워크 팬아웃은 $O(N)$).
+   - **DB**: SQLite(`better-sqlite3`) → **PostgreSQL** (`@prisma/adapter-pg` + PgBouncer, PR #1 1단계부터 비파티션 **`MessageSendKey`**(7일 유지)·`Room.lastSeq`/`Message.seq` 계약을 그대로 계승 → Phase 1은 비파티션 유지 후 대용량 Phase 3에서 기존 안정 ID(`TEXT`) 유지 + `createdAt` 월별 Range 파티셔닝·FK 재구축 컷오버, `PGroonga` + `pgvector` 하이브리드 검색).
+   - **실시간 확장**: Socket.IO **`@socket.io/redis-streams-adapter`**(단기 재연결 보조) + **`MessageOutbox` + `afterSeq` DB 증분 재동기화·주기적 고수위(`lastSeq`) 비교**로 마지막 메시지 유실까지 포함한 종단 간 복구 범위를 명확화한다. 세션 폐기는 **선행 Redis 펜싱(`revocation:epoch`) + `RevocationOutbox`·릴레이 워터마크 감시(fail-closed DB 폴백) + 각 노드의 `deliverLocal()` 로컬 송신 게이트**로 정상 지연 창과 검증–`emit` 경합을 차단한다(완전 공개 방 예외 시 `emit` 호출 $O(1)$, 실제 네트워크 팬아웃 $O(N)$ 구분).
    - **알림·미디어·다국어**: BullMQ 비동기 푸시 팬아웃(Web Push VAPID → Capacitor APNs/FCM), Cloudflare R2 Presigned URL 미디어 파이프라인(WebP/AVIF 최적화), 번들 예산(<200KB)을 지키는 컴파일 타임 i18n(`Paraglide-JS` 또는 `Lingui`) + 표준 `Intl`/CSS Logical Properties.
    - **보안/E2EE**: 공개 방은 검색·AI 요약·규제 모더레이션을 위해 E2EE 대신 **운영 인프라 계층의 전송·저장 암호화(TLS + DB/스토리지 볼륨 AES-256 암호화 적용 목표)**를 채택하고, **IETF MLS(RFC 9420)** 기반 E2EE는 12개월+ 단계의 비공개 그룹/1:1 DM 선택형 기능으로 분리한다. 웹 클라이언트 계층에서는 WebAuthn Passkey, Strict CSP + Trusted Types, Web Crypto API(`SubtleCrypto`), WebRTC Encoded Transforms, 임베드 격리(`sandbox`/`Permissions-Policy`)를 단계적으로 결합한다.
    - **모던 웹 품질 거버넌스**: `web.dev`·`MDN Web Docs` 기준에 맞춰 **CI 번들/Lighthouse 하드 게이트 구축 + 실사용자(RUM) INP ≤ 200ms 예산, 실시간 채팅 특화 웹 접근성(`role="log"`·`inert`·포커스 관리), 브라우저 스토리지 축출 대비 복구·멀티 탭 코디네이션(`BroadcastChannel`/`Web Locks`), Web Platform Baseline 기반 점진적 향상**을 전 단계 가드레일로 내재화한다.
@@ -75,7 +76,7 @@
 
 | 기술 패러다임 | 대표 기술 / 프로토콜 | 강점 | 한계 및 주의점 | 모아(Moa) 적용 판단 |
 | --- | --- | --- | --- | --- |
-| **브로커 기반 WebSocket 수평 확장** | Socket.IO 4.8 + `@socket.io/redis-streams-adapter` | 기존 `redis-adapter`(Classic Pub/Sub)의 "fire-and-forget" 한계를 보완해 Redis 서버와의 일시 단절 시 append-only 스트림(`XADD`/`XREAD`) 재개와 `connectionStateRecovery` 기반 단기 복구를 지원 [T1, T2, T8]. | 스트림 길이 제한(`maxLen` 트리밍), `maxDisconnectionDuration` 초과, 서버 강제 종료(`io server disconnect`), 오프셋 미초기화 시 복구가 실패할 수 있어 **종단 간 무손실을 보장하지 않음** → DB 기준 증분 재동기화 필수 [T1, T8]. | **Phase 1 전환 조건 충족 시 채택**. 현행 Socket.IO 코드베이스를 유지하며 수평 확장하되, 종단 간 정합성은 PostgreSQL 증분 재동기화(PR #1 B2)와 결합. |
+| **브로커 기반 WebSocket 수평 확장** | Socket.IO 4.8 + `@socket.io/redis-streams-adapter` | 기존 `redis-adapter`(Classic Pub/Sub)의 "fire-and-forget" 한계를 보완해 Redis 서버와의 일시 단절 시 append-only 스트림(`XADD`/`XREAD`) 재개와 `connectionStateRecovery` 기반 단기 복구를 지원 [T1, T2, T8]. | 스트림 길이 제한(`maxLen` 트리밍), `maxDisconnectionDuration` 초과, 서버 강제 종료(`io server disconnect`), DB 저장 후 `emit`만 실패한 마지막 메시지(후속 이벤트 부재) 시 복구 실패 가능 → **`MessageOutbox` + `afterSeq` DB 증분 재동기화·주기적 `lastSeq` 비교** 필수 [T1, T8]. | **Phase 1 전환 조건 충족 시 채택**. 현행 Socket.IO 코드베이스를 유지하며 수평 확장하되, 종단 간 복구는 PR #1 B1·B2의 `MessageSendKey`/`afterSeq` 계약과 `MessageOutbox`·주기적 고수위 비교로 완성. |
 | **차세대 전송 프로토콜** | **WebTransport** (HTTP/3 + QUIC / UDP) | TCP Head-of-Line(HOL) 블로킹 해소, 핸드셰이크 RTT 단축. MDN [WebTransport API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) 기준으로 신뢰 스트림(reliable streams)과 저지연 비신뢰 데이터그램(unreliable datagrams)을 모두 지원하며, Socket.IO 4.7+ 네이티브 지원이 확산 중 [T3, T4, MDN3]. | 브라우저 지원 편차 및 일부 기업 방화벽/VPN의 UDP 차단 → 반드시 표준 [WebSocket API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API) 자동 폴백 병행 필요 [T4, MDN3, MDN14]. | **중장기 활성화 (Phase 2~3)**. Socket.IO 트랜스포트 옵션으로 점진 도입. |
 | **Local-First Sync Engine** | Rocicorp Zero, ElectricSQL, PowerSync + 클라이언트 SQLite(WASM/OPFS) | 0ms에 가까운 즉시 전송·오프라인 읽기/쓰기, Postgres 논리 복제 기반 자동 동기화. 브라우저 [Origin Private File System(OPFS)](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system)로 로컬 DB 성능을 확보 [T5, T6, MDN6]. | WASM SQLite 로딩으로 초기 번들 증가 위험, 대형 공개 방의 권한·부분 동기화 설계 복잡도 및 브라우저 스토리지 축출(Eviction) 관리 부담 [WD7, MDN6]. | **부분 개념만 차용**. 풀 엔진 교체 대신 IndexedDB 캐시 + 오프라인 아웃박스 큐로 경량 번들(<200KB)을 유지. |
 | **엣지 상태형 코디네이션** | **Cloudflare Durable Objects** (SQLite 내장) | 방(Room) 1개 = 단일 스레드 Durable Object 1개로 매핑 가능, 글로벌 저지연 엣지 WebSocket 처리 [T7]. | 특정 클라우드 벤더(Cloudflare) 종속성 및 기존 Node/Hono/Prisma 서버 구조 전면 재작성 필요. | **장기 참고 대안**. 글로벌 멀티 리전 초저지연 요구가 커질 때 게이트웨이 계층으로 검토. |
@@ -220,7 +221,7 @@ flowchart TB
     end
 
     subgraph Data["데이터 & 검색 계층"]
-        PG["PostgreSQL + PgBouncer (Messages/Idempotency, 12m+ Partitioned, PGroonga, pgvector)"]
+        PG["PostgreSQL + PgBouncer (Messages/MessageSendKey, 12m+ createdAt Partitioned, PGroonga, pgvector)"]
         Search["Meilisearch (선택: 초고속 오타교정 검색 확장 시)"]
     end
 
@@ -234,7 +235,7 @@ flowchart TB
     Web & Mob -.->|"직접 업로드/조회"| R2
     Web & Mob -.->|"음성/영상 (12m+)"| LK
 
-    API1 & API2 <-->|"Redis Streams Adapter + Revocation Control Stream (TLS/ACL)"| Redis
+    API1 & API2 <-->|"Redis Streams (deliverLocal + Revocation Fencing, TLS/ACL)"| Redis
     API1 & API2 --> PG
     API1 & API2 --> Queue
 
@@ -259,14 +260,26 @@ flowchart TB
 #### 2) Prisma 7 기반 저비용 마이그레이션 및 스키마 설계
 
 - **Prisma 7 이점**: 현재 모아는 이미 Prisma 7.10의 순수 TypeScript 클라이언트와 드라이버 어댑터(`@prisma/adapter-better-sqlite3`)를 사용 중이다 [D2]. `datasource`를 `postgresql`로 전환하고 `app/apps/api/src/lib/db.ts`의 어댑터를 **`@prisma/adapter-pg` + `pg.Pool`(+ PgBouncer Transaction Pooling)**로 교체하면 도메인 서비스 코드 대부분을 재사용할 수 있다 [D2].
-- **ID·멱등성 및 파티셔닝 전략 (PR #1 정합성 반영)**:
-  - `Message.id`는 현행 `cuid()`에서 시간 정렬성과 분산 생성이 우수한 **UUIDv7** (또는 64비트 Snowflake/TSID) 도입을 검토한다. B-tree 인덱스 단편화를 줄이고 커서 페이지네이션 성능을 높인다.
-  - **파티셔닝과 유니크 제약 충돌 해소 ([PostgreSQL Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) [D6])**: PostgreSQL 파티션 테이블은 모든 `PRIMARY KEY`와 `UNIQUE` 제약에 파티션 키 컬럼이 포함되어야 한다. 따라서 `createdAt` 기준 월별 Range 파티셔닝을 단순 적용하면 현행 단일 PK(`Message.id`)와 PR #1(B1)이 도입하는 전역 멱등성 제약(`UNIQUE(senderId, clientId)`)을 그대로 유지할 수 없다. 이를 단계별로 분리해 정합성을 지킨다.
-    - **Phase 1(PostgreSQL 전환 초기 — 파티셔닝 보류)**: 누적 수천만 행 미만 단계에서는 비파티션 단일 `Message` 테이블과 `(roomId, createdAt DESC, id DESC)` 복합 인덱스로 충분하다. 파티셔닝을 보류해 현행 `Message.id` 단일 PK 및 PR #1의 `@@unique([senderId, clientId])`를 무충돌로 유지하되, `Message.id` UUIDv7 전환과 `MessageRepository` 추상화만 선행한다.
-    - **Phase 3(대용량 파티셔닝 전환 시 공존 설계)**:
-      1. **멱등성 테이블 분리**: `(senderId, clientId)` 전역 유니크 보장은 파티션 본 테이블에서 분리해 **비파티션 경량 테이블 `MessageIdempotency(senderId, clientId, messageId, messageCreatedAt, createdAt)`**에 `PRIMARY KEY (senderId, clientId)`로 둔다. 메시지 저장과 동일 트랜잭션에서 `INSERT ... ON CONFLICT DO NOTHING`으로 중복을 차단하고, 24~72시간 TTL 배치 삭제로 테이블 크기를 소형 유지한다.
-      2. **PK·FK 정합성 설계(2안 중 택1)**: **안 A(권장 — UUIDv7 `id` 월별 Range 파티셔닝)**는 시간 Prefix가 내장된 UUIDv7 `id`를 파티션 키로 사용해 `PRIMARY KEY (id)` 단일 PK와 모든 자식 테이블(`Attachment`, `Reaction`, `replyToId`/`threadRootId`)의 단일 컬럼 FK를 그대로 유지한다. **안 B(`createdAt` Range 파티셔닝)**를 택할 경우 `PRIMARY KEY (id, createdAt)` 복합 PK로 전환하고, 자식 테이블에 복합 FK `(messageId, messageCreatedAt)`를 두거나 앱 계층 참조+논리 삭제로 관리한다.
-      3. **무중단 마이그레이션**: `MessageIdempotency` 테이블 선행 도입·이중 쓰기 → 신규 파티션 테이블 생성 및 과거 이력 월별 청크 백필 → 건수·해시 검증 후 트랜잭션 스왑(또는 논리 복제 컷오버) 순으로 전환한다. 파티션 키 누락 풀스캔 모니터링 [D1] 및 오래된 파티션의 R2 Parquet 콜드 아카이빙을 병행한다.
+- **ID·멱등성 및 파티셔닝 전략 (PR #1 canonical 계약 통일 및 안정 ID·FK 전환 절차)**:
+  - **PR #1 canonical 멱등성·순번 계약 계승 (전 단계 단일 계약)**: PR #1(`docs/design-improvement.md` B1·B2)을 단일 기준(Canonical)으로 삼아 1단계부터 다음 계약을 Phase 1~3 전 구간에 일관 적용한다.
+    - **멱등 키 테이블**: `Message` 본 테이블이 아니라 **처음부터 비파티션 별도 테이블 `MessageSendKey(senderId, clientId, messageId, createdAt)`**에 `PRIMARY KEY (senderId, clientId)`로 둔다. 메시지 `INSERT`와 동일 DB 트랜잭션에서 기록하고 **7일 유지** 후 정리한다(C6 정리 작업과 동일 주기). 클라이언트의 오프라인 아웃박스 재전송 보관 상한도 **7일**로 일치시켜(7일 초과 미전송 항목은 만료·사용자 확인 재전송 처리) 7일 내 재시도 시 중복 생성 0건을 보장한다.
+    - **방 내 순번**: `Room.lastSeq Int` + `Message.seq Int`를 도입해 메시지 저장 트랜잭션에서 `Room.lastSeq`를 원자적으로 1 증가시켜 부여한다(기존 메시지는 방별 `(createdAt, id)` 순서로 백필). 비파티션 DB에서는 `@@unique([roomId, seq])`를 두고, 파티션 전환 시 PostgreSQL 규칙에 따라 `UNIQUE (roomId, seq, createdAt)`으로 변경하며 순번 유일성 보장은 `Room.lastSeq` 원자 증가가 맡는다.
+  - **안정 ID 유지 원칙 (`cuid()` 불변, `TEXT` 타입 유지)**:
+    - 현행 `Message.id`는 `cuid()` 문자열(`TEXT`)이며 외부 공유 링크, AI 요약 원문 인용, 클라이언트 캐시, `MessageSendKey.messageId`, `RoomMember.lastReadMessageId`, 자식 테이블 참조가 모두 이 ID에 의존한다. 기존 `cuid()` 값은 PostgreSQL `UUID` 컬럼에 그대로 적재할 수 없고, 과거 ID를 일괄 치환하려면 별도 `MessageIdMap(oldCuid PK, newUuid UNIQUE)` 매핑 테이블과 전 자식·외부 링크 이중 조회 계층이 필요해 위험과 비용이 과도하다.
+    - 따라서 **기존 `Message.id` 컬럼 타입(`TEXT`)과 과거 `cuid()` 값은 절대 변환하지 않고 그대로 유지(안정 ID 유지안)**한다. 향후 신규 행의 인덱스 지역성 개선이 필요할 경우에만 신규 생성기를 `TEXT` 호환 시간 정렬 문자열(UUIDv7 문자열 또는 ULID)로 교체할 수 있으나, 파티션 키는 ID 문자열이 아니라 `createdAt`을 사용한다.
+  - **파티셔닝과 PK·유니크·FK 공존 구조 ([PostgreSQL Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) [D6])**:
+    - **Phase 1(PostgreSQL 전환 초기 — 파티셔닝 보류)**: 누적 수천만 행 미만 단계에서는 비파티션 단일 `Message` 테이블과 `(roomId, createdAt DESC, id DESC)`, `(roomId, seq)` 인덱스로 충분하다. `MessageSendKey`는 PR #1부터 이미 비파티션으로 분리되어 있으므로 Phase 1 전환 및 향후 Phase 3 파티셔닝 모두 스키마 재설계 없이 그대로 유지된다. 단, 추후 Phase 3 복합 FK 전환을 대비해 Phase 1~2에서 신규 추가하는 자식 테이블(`Attachment`, `Reaction`, `ModerationReport`)에는 `messageCreatedAt DateTime` 컬럼을 함께 저장해 둔다.
+    - **Phase 3(대용량 시 `createdAt` 월별 Range 파티셔닝 전환)**:
+      1. **PK·유니크**: `PARTITION BY RANGE (createdAt)` 적용 시 `PRIMARY KEY (id, createdAt)` 복합 PK와 `UNIQUE (roomId, seq, createdAt)`으로 구성한다 [D6]. 비파티션 `MessageSendKey`는 변경 없이 그대로 유지한다.
+      2. **자식 테이블 FK 및 참조 정합성**: PostgreSQL에서 파티션 테이블을 참조하는 FK는 파티션 키를 포함한 `(id, createdAt)` 복합 참조가 필요하다 [D6]. 강한 참조가 필요한 `Attachment`·`Reaction`·`ModerationReport`는 복합 `FOREIGN KEY (messageId, messageCreatedAt) REFERENCES Message(id, createdAt)`로 재구축하고, 콜드 아카이브(R2 Parquet) 이관이 잦은 참조(`MessageSendKey.messageId`, `RoomMember.lastReadMessageId`, `Message.replyToId`/`threadRootId`)는 DB FK 대신 앱 트랜잭션 검증 + 고아 참조 점검 배치로 관리한다.
+      3. **기존 ID·FK 무중단 전환, 검증 및 롤백 절차 (7단계)**: 단순 `ALTER TABLE RENAME` 스왑만으로는 기존 자식 테이블의 PostgreSQL FK(이전 테이블 OID 참조)가 새 파티션 테이블로 자동 이관되지 않으므로 아래 순서를 따른다.
+         - **① 준비**: 월별 파티션이 사전 생성된 `Message_part` (`PRIMARY KEY (id, createdAt)`, `UNIQUE (roomId, seq, createdAt)`) 생성 및 자식 테이블의 누락 `messageCreatedAt` 백필(신규 행은 앱·트리거로 자동 기록).
+         - **② 전환 중 동시 쓰기(Dual-Write)**: 기존 `Message`에 `AFTER INSERT/UPDATE/DELETE` 트리거(또는 `MessageRepository` 이중 쓰기)를 부착해 전환 중 발생하는 모든 동시 쓰기를 `Message_part`에 멱등 반영(`ON CONFLICT (id, createdAt) DO UPDATE`).
+         - **③ 과거 이력 청크 백필**: 컷오버 기준 시점 이전 과거 행을 `(createdAt, id)` 키셋 청크(예: 1만 건 단위, 쓰기 스로틀링)로 기존 `cuid()` 그대로 `Message_part`에 백필.
+         - **④ 정합성 검증**: 월별 행 수, `MAX(seq)`/`SUM(seq)` 체크섬, 샘플 행 컬럼 해시, `MessageSendKey`·자식 테이블 고아 참조 0건 대조.
+         - **⑤ FK 재구축 포함 컷오버**: 짧은 쓰기 동결 창(수 초 내 `LOCK TABLE Message IN ACCESS EXCLUSIVE MODE` 또는 읽기 전용 전환)에서 잔여 델타 일치 확인 → (a) 기존 `Message`를 가리키는 자식 FK 명시적 `DROP CONSTRAINT` → (b) 테이블 스왑(`Message` → `Message_legacy`, `Message_part` → `Message`) 및 인덱스·제약명 정비 → (c) 자식 테이블에 신규 `Message(id, createdAt)` 대상 복합 FK를 `NOT VALID`로 추가 후 쓰기 잠금 즉시 해제 → (d) 서비스 재개 뒤 무잠금 온라인 `VALIDATE CONSTRAINT` 실행.
+         - **⑥ 롤백 안전망(24~72시간 역방향 이중 쓰기)**: 컷오버 직후 신규 `Message` → `Message_legacy` 역방향 트리거를 24~72시간 유지한다. 파티션 프루닝 누락·쿼리 플랜 회귀 등 이상 발생 시 데이터 유실 없이 `Message_legacy`로 즉시 역스왑하고 기존 단일 FK를 복원(롤백)할 수 있다.
+         - **⑦ 정리**: 안정화 확인 후 역방향 트리거 제거, `Message_legacy` 아카이브 후 삭제. 파티션 키 누락 풀스캔 모니터링 [D1] 및 오래된 파티션 R2 Parquet 콜드 아카이빙 병행.
 - **한국어 전문 검색 & AI RAG 검색**:
   - **1단계(Phase 2 초기 — 단일 DB Zero-ETL)**: PostgreSQL에 **`PGroonga`**(별도 동기화 파이프라인 없이 한국어 띄어쓰기·부분일치·형태소 검색 지원)와 **`pgvector`**(HNSW 인덱스, `halfvec` 반정밀도 양자화로 메모리 절감)를 함께 올려 **키워드 + 벡터 RRF 하이브리드 검색**을 구현한다 [D3, D4].
   - **2단계(검색 UX 고도화 시)**: 오타 교정(Typo-tolerance), 실시간 자동완성, 다중 패싯 필터가 핵심 차별점이 되는 시점에 **Meilisearch**를 Transactional Outbox + Redis Streams 비동기 동기화로 추가한다 [D5].
@@ -280,24 +293,39 @@ flowchart TB
 
 현행 [`app/apps/api/src/ws/socket.ts`](../app/apps/api/src/ws/socket.ts)와 [`app/apps/api/src/lib/session.ts`](../app/apps/api/src/lib/session.ts)에서 확인된 확장 병목을 다음 4가지 설계로 해소한다.
 
-1. **인터노드 어댑터: `@socket.io/redis-streams-adapter` 채택 및 종단 간 전달 보장 경계**
-   - 일반 `@socket.io/redis-adapter`(Classic Pub/Sub)는 Redis 연결 순단 시 브로드캐스트 패킷을 복구할 수 없다 [T1]. 반면 **`@socket.io/redis-streams-adapter`**는 Redis Streams(`XADD`/`XREAD`, `maxLen` 트리밍, 클러스터 `streamCount` 샤딩)를 통해 Redis 서버와의 일시 단절 시 스트림을 재개하고, 다중 노드 환경에서도 Socket.IO의 **`connectionStateRecovery`**를 지원한다 [T1, T2, T8].
-   - **한계 및 DB 기준 증분 재동기화(종단 간 무손실 원천)**: Redis Streams와 `connectionStateRecovery`는 스트림 길이 제한(`maxLen` 트리밍), `maxDisconnectionDuration` 초과, 서버 강제 종료(`io server disconnect`), 오프셋 미초기화 또는 Redis 장애 시 **복구가 실패할 수 있어 단독으로는 종단 간 무손실을 보장하지 않는다** [T1, T8]. 따라서 **메시지 영속화의 권위 원천은 PostgreSQL DB**로 두고, 재연결 시 `socket.recovered === false`이거나 공백이 의심되면 클라이언트가 마지막 확인 커서로 **`GET /api/rooms/:id/messages?after=<messageId>`(PR #1 B2)** 증분 재동기화를 실행해 누락을 복구한다(발신 재시도는 PR #1 B1의 `clientId`로 멱등 보장). 또한 Socket.IO 어댑터는 Redis Streams 페이로드를 서명·암호화·인증하지 않으므로 [T1], Redis 구간에 TLS·ACL·사설망 격리를 필수로 적용한다.
-2. **세션 폐기 전파 및 브로드캐스트 리팩터링 (수신 차단 경계 유지·장애 대응·비용 정정)**
+1. **인터노드 어댑터: `@socket.io/redis-streams-adapter` 채택 및 종단 간 전달 보장 범위**
+   - 일반 `@socket.io/redis-adapter`(Classic Pub/Sub)는 Redis 연결 순단 시 브로드캐스트 패킷을 복구할 수 없다 [T1]. 반면 **`@socket.io/redis-streams-adapter`**는 Redis Streams(`XADD`/`XREAD`, `maxLen` 트리밍, 클러스터 `streamCount` 샤딩)를 통해 Redis 서버와의 일시 단절 시 스트림을 재개하고, 다중 노드 환경에서도 Socket.IO의 **`connectionStateRecovery`**를 지원한다 [T1, T2, T8]. 또한 어댑터는 Redis 페이로드를 서명·암호화·인증하지 않으므로 [T1], Redis 구간에 TLS·ACL·사설망 격리를 필수로 적용한다.
+   - **단독 복구의 한계와 마지막 메시지 유실 시나리오**: Redis Streams와 `connectionStateRecovery`는 `maxLen` 트리밍, `maxDisconnectionDuration` 초과, 서버 강제 종료(`io server disconnect`), 오프셋 미초기화 또는 Redis 장애 시 복구가 실패할 수 있어 단독으로는 종단 간 무손실을 보장하지 않는다 [T1, T8]. 더 나아가 **수신자의 연결과 탭(`visible`)이 유지된 상태에서 방의 마지막 메시지가 DB 저장 후 `emit`만 실패하고 발신자도 재전송하지 않으면**, 후속 메시지가 없어 `seq` 공백이 드러나지 않고 재연결/`visibilitychange` 신호도 발생하지 않아 단순 재연결·공백 탐지만으로는 해당 메시지가 무기한 누락될 수 있다.
+   - **종단 간 복구 계약 및 보장 범위 (PR #1 B1·B2 canonical 계약 통일)**:
+     - **서버 측 내구성 발행 (`MessageOutbox`)**: 다중 노드 확장 시 `message:send` DB 트랜잭션에서 `Message` 저장·`Room.lastSeq` 증가·`MessageSendKey` 삽입과 함께 **동일 트랜잭션에 `MessageOutbox(roomId, seq, messageId, status='PENDING')`**를 기록한다. 커밋 직후 즉시 발행(`PUBLISHED`)하되, `emit`/Redis 발행 실패·노드 크래시 시 Outbox 워커가 백오프 재시도로 재발행해 발신자 재전송이나 후속 메시지 없이도 연결 중인 수신자에게 전달한다(클라이언트는 `id`/`seq` 중복 제거로 멱등 처리).
+     - **수신 측 `afterSeq` 증분 동기화 및 후속 이벤트 무의존 복구**:
+       1. 재연결 시 서버가 방 가입 완료 후 `session:ready { rooms: [{ roomId, lastSeq }] }`를 보내고, 클라이언트는 버퍼링 개시 뒤 **`GET /api/rooms/:id/messages?afterSeq=<seq>&limit=100`**(PR #1 B1·B2 canonical API)으로 빈 구간을 보충한다.
+       2. 후속 메시지 도착 시 `seq > lastSeq + 1` 공백을 즉시 감지해 `afterSeq` 조회로 복구한다.
+       3. **후속 메시지·재연결이 없는 마지막 메시지 유실 대비**: 활성(`visible`) 방에서 유휴 상태가 지속될 때 **주기적 고수위(`lastSeq`) 비교**(예: 15~30초 간격 경량 `room:sync-head` 하트비트 응답에 현재 활성 방의 서버 `Room.lastSeq`를 포함하거나 경량 `afterSeq` 확인)를 수행해 `serverLastSeq > clientLastSeq` 감지 시 즉시 `afterSeq` 조회로 누락된 마지막 메시지를 자동 보충한다.
+     - **대형 공백 복구 기준 및 보장 범위 한정 (PR #1 B2 정의 일치)**: 공백 0~100건은 `afterSeq` 1회, 101~500건은 최대 5회로 전량 채우며, **501건 이상은 서버 고수위 `lastSeq` 기준 최신 500건만 채우고 이전 구간 앞에 경계를 표시**한다(나머지는 경계 스크롤 시 역방향 커서로 복원). 본 보고서에서 **"누락 0건"**은 **경계 표시 없이 빠진 메시지가 0건**이며, 마지막 메시지 `emit` 실패처럼 후속 이벤트가 없는 장애도 `MessageOutbox` 재발행 및 주기적 고수위(`lastSeq`) 비교를 통해 **유한 시간(Outbox 재시도 수 초 / 유휴 고수위 비교 ≤ 30초) 내 최종 복구**되는 범위로 명확히 한정한다.
+2. **세션 폐기 전파 및 로컬 송신 게이트 리팩터링 (정상 지연·검증–`emit` 경합 차단, 비용 정정)**
    - **현행 비용의 정확한 진단**: `socket.ts:252-285`의 `handleSend`는 매 메시지마다 ① `io.in("conversation:<roomId>").fetchSockets()`로 방 전체 소켓 객체를 수집하고, ② `prisma.session.findMany({ where: { id: { in: sessionIds } } })`로 **수신자별 $N$회가 아닌 `IN` 일괄 DB 조회 1회**를 실행한 뒤, ③ `isFamilyRevoked` 검사 후 소켓마다 개별 `target.emit()`을 호출한다. 따라서 현행 단일 노드에서의 $O(N)$ 병목은 $N$건 후보·`IN` 파라미터/결과 처리, 개별 `emit` 반복(Socket.IO 방 단위 패킷 1회 인코딩 미활용), 그리고 $N$개 소켓으로의 네트워크 팬아웃이다. **`fetchSockets()`의 클러스터 전체 소켓 조회 RPC 팬아웃은 현행 단일 노드에는 없으며 다중 노드로 수평 확장한 후 발생하는 위험**이다.
-   - **비원자성 해소 및 폐기 전파 (Transactional Outbox + DB 권위)**: DB 커밋과 Redis 기록/발행은 별도 시스템이므로 단순 병렬 호출은 원자적이지 않고 부분 실패·이벤트 유실 위험이 있다.
-     - 로그아웃·토큰 재사용 폐기 시 **동일 PostgreSQL 트랜잭션 안에서 `Session.revokedAt` 갱신과 `RevocationOutbox` 레코드 삽입을 원자적으로 커밋**한다.
-     - 요청 처리 노드는 커밋 전 현행 `markFamilyRevoked` + `socketsLeave` + `disconnectSockets(true)`를 즉시 수행하고, Outbox 릴레이 워커가 Redis 폐기 키(`revoked:family:<familyId>`, TTL ≥ 액세스 토큰 잔여 수명 15분) 기록과 Redis 제어 스트림 발행을 at-least-once로 재시도 전파한다.
-     - 모든 API 노드는 제어 스트림을 구독해 수신 즉시 로컬 폐기 맵 반영 + `io.in("session:<familyId>").socketsLeave(...)` + `disconnectSockets(true)`를 실행한다.
-   - **수신 차단 경계 유지 및 허용 범위**:
-     - **기본 경계(멤버 전용·비공개 방 및 현행 F01 동등 경계 구간)**: 이벤트 전파 지연으로 폐기 세션에 메시지가 유출되지 않도록, 각 노드는 로컬 소켓 송신 직전 **로컬 폐기 맵 + Redis 폐기 레지스트리(로컬 방 접속 소켓의 고유 `familyId` 집합 대상 1회 `MGET`/파이프라인 확인 또는 로컬 동기화 검증)**를 거쳐 현행 `socket.ts:252-285`의 수신 차단 경계를 유지한다.
-     - **예외 허용 범위**: 비로그인 게스트 프리뷰도 열람할 수 있는 완전 공개 방에 한해 명시적 보안·제품 합의 하에 `io.to("conversation:<roomId>").emit("message:new", result)` 직접 방 브로드캐스트(수 ms 비동기 전파 지연 허용)를 선택 적용할 수 있다. 이때 **`O(1)`은 서버의 브로드캐스트 API 호출 및 방 단위 패킷 인코딩 횟수이지, 실제 수신자 $N$명에게 프레임을 전달하는 전체 네트워크·소켓 I/O 팬아웃 비용($O(N)$)이 아니다.** 발신자 `message:send` 경로는 방 공개 여부와 무관하게 DB 트랜잭션 내 세션 검증을 유지한다.
-   - **Redis 장애·연결 단절·이벤트 유실 시 Fail-Closed & 재동기화**:
-     - Redis 조회/구독 실패 또는 제어 스트림 단절 감지 시 **fail-closed**로 동작한다: ① `message:send` 발신 검증은 PostgreSQL `Session` 직접 조회로 폴백(DB도 장애 시 전송 거절), ② 제어 스트림이 끊긴 노드는 수신 브로드캐스트 전 로컬 소켓의 활성 `sessionId`를 PostgreSQL 배치 조회로 폴백(또는 재동기화 완료 전 해당 노드의 신규 브로드캐스트 일시 차단), ③ Redis 재연결 즉시 `RevocationOutbox`의 최근 15분(`revokedAt > lastSyncedAt`) 분량을 PostgreSQL에서 증분 재동기화해 누락된 폐기 패밀리를 일괄 강제 종료한다.
+   - **문제 인식 — Outbox 지연 창과 검증–`emit` 경합**: DB 폐기 커밋 후 Outbox 릴레이가 Redis에 쓰기 전에 지연·중단되면 Redis 연결 자체가 정상이어도 다른 노드의 로컬 맵·`MGET`은 모두 미폐기로 관측되어 비공개 방 메시지가 유출될 수 있으며, 비동기 검증 응답 이후 실제 `emit` 직전에 폐기가 커밋되는 TOCTOU 경합도 차단해야 한다. 또한 원격 노드에 `io.to(room).emit()`을 그대로 날리면 Socket.IO 어댑터가 앱 검증을 거치지 않고 소켓에 즉시 써버린다.
+   - **권위 있는 폐기 직렬화·펜싱 프로토콜 — 배송 리스(Delivery Lease) + 폐기 ACK 배리어 (멤버 전용·비공개 방 및 F01 동등 경계 유지)**:
+     - **노드 배송 리스(Delivery Lease)**: 각 API 노드는 멤버 전용·비공개 방의 로컬 송신 권한을 유지하기 위해 Redis(또는 DB 백업 워터마크)에서 짧은 **배송 리스(`lease:node:<nodeId>`, TTL = 1초, 300ms 주기 갱신)**와 릴레이 헬스 워터마크(`revocation:relay_heartbeat`)를 유지한다. 리스가 만료(`Date.now() >= localLeaseExpiresAt`)된 노드는 로컬 송신 게이트에서 **즉시 fail-closed(송신 차단 후 DB 직접 검증/재동기화)**로 전환한다.
+     - **권위 폐기 결정 경계(Linearization Point, $T_{\text{revoke}}$)**: A 노드가 아래 Step 1~2(DB 커밋 + 전 활성 노드의 로컬 폐기 배리어 ACK 완료, 미응답 노드는 최대 리스 TTL 1초 만료 대기)를 완료한 시점을 $T_{\text{revoke}}$로 정의한다. $T_{\text{revoke}}$ 이후에는 어떤 노드의 비동기 검증이 대기 중이더라도 해당 폐기 세션에 메시지가 0건 전달됨을 구조적으로 보장한다.
+     - **폐기 절차 (A 노드 — 선행 펜싱 + 동기 배리어 + DB 커밋/Outbox 백업)**:
+       1. **Step 1 (로컬 즉시 차단 + Redis 선행 펜싱 + 노드 배리어 전파)**: DB 커밋 **전에** ① 로컬 `markFamilyRevoked(familyId)` + `socketsJoin("revoked")`를 동기 실행하고, ② Redis에 분산 소유권 Hash **`HSET revoked:pending:<familyId> <attemptId> 1`**(TTL ≥ 15분) + **`INCR revocation:epoch`** 기록과 함께 활성 노드 목록(`lease:node:*`)에 **`revocation:fence { familyId, epoch }`** 제어 이벤트를 발행한다.
+       2. **Step 2 (DB 원자 커밋 + Outbox 백업 + 배리어 수렴)**: 동일 PostgreSQL 트랜잭션에서 `Session.revokedAt` 갱신과 `RevocationOutbox(familyId, epoch, status='PENDING')` 삽입을 커밋한다. 동시에 모든 활성 노드는 `revocation:fence` 수신 즉시 자기 프로세스의 로컬 `revokedFamilies` 맵 반영·`socketsJoin("revoked")`·`disconnectSockets(true)`를 **동기 실행한 뒤 `ACK(nodeId, familyId, epoch)`를 반환**한다. A 노드는 ① 모든 활성 노드의 ACK를 수신하거나, ② 응답 없는 노드의 배송 리스(최대 1초)가 만료된 뒤에야 폐기 완료($T_{\text{revoke}}$)로 확정한다. (Step 1의 Redis 기록이 실패한 경우에도 DB 커밋은 우선 진행하며, 미전달 Outbox·리스 만료로 전 노드가 최대 리스 TTL 내 fail-closed DB 검증으로 수렴한다.)
+       3. **Step 3 (확정 승격 / 안전한 롤백)**: DB 커밋 성공 시 Redis **`SET revoked:committed:<familyId> <epoch> EX 900`**(≥ 액세스 토큰 수명 15분) 기록 및 `RevocationOutbox`를 `PUBLISHED`로 갱신한다. DB 트랜잭션이 실패·롤백된 경우에는 자기 `<attemptId>`가 소유한 `HDEL revoked:pending:<familyId> <attemptId>`만 제거해 타 동시 확정 폐기를 덮어쓰지 않도록 한다(현행 `session.ts`의 `mark-overwrite`/`unmark-ownership` 규칙의 분산 이식).
+     - **각 노드의 실제 로컬 송신 경로 적용 (`deliverLocal()` 로컬 송신 게이트)**:
+       - 멤버 전용·비공개 방에서는 발신 처리 노드가 `io.to("conversation:<roomId>").emit()`으로 어댑터 직통 브로드캐스트를 수행하지 않고, **Redis Streams 인터노드 메시지 채널(또는 전용 `serverSideEmit`/어댑터 수신 훅)**로 `{ roomId, seq, message, minRevocationEpoch }`를 전 노드에 전달한다.
+       - **각 API 노드는 자기 프로세스의 로컬 송신 핸들러 `deliverLocal(roomId, payload)`에서 로컬 소켓 집합(`io.of("/").adapter.rooms.get("conversation:<roomId>")`)에 대해서만 아래 2단계 펜싱 후 송신**한다.
+       - **1단계 (권위 상태 조회 + 리스·릴레이 워터마크 검사, `await`)**: 로컬 방 소켓 중 PR #1 E1의 동기 제외 방(`pending`, `revoked`, 현재 시각 기준 지난 `exp:<버킷>`)에 속하지 않은 활성 후보와 고유 `familyId` 집합을 뽑는다. Redis 파이프라인 1회로 `[GET revocation:epoch, GET revocation:relay_heartbeat, EXISTS revoked:committed:<id>..., HLEN revoked:pending:<id>...]`를 조회한다. **Redis 연결 장애뿐만 아니라, Redis 연결이 정상이어도 ① 로컬 배송 리스 만료, ② `revocation:relay_heartbeat` TTL(≤ 2초) 만료, ③ 미전달 `RevocationOutbox` lag 초과 감지 시 즉시 fail-closed로 전환**해 PostgreSQL `Session` 테이블에서 후보 `sessionId`의 `revokedAt`/`expiresAt`을 직접 `IN` 배치 조회한다(DB까지 장애 시 해당 방 로컬 송신 보류 → 클라이언트는 `MessageOutbox`·`afterSeq`로 복구).
+       - **2단계 (검증–`emit` TOCTOU 차단 — `await` 없는 단일 동기 구간)**: 1단계 비동기 조회가 끝난 뒤 실제 송신 직전에 **`await` 없는 단일 동기 구간**에서 다음 세 가지를 한 번에 검사한다. ① `Date.now() < localLeaseExpiresAt`(리스 유효 — 정지·분단된 노드의 지연 송신을 수학적으로 차단; 만료 시 즉시 송신 중단·fail-closed 재검증), ② 로컬 `revokedFamilies` 맵 및 동기 제외 방(`pending`, `revoked`, 현재 시각 기준 지난 `exp:<버킷>` — `revocation:fence` 수신 시 동기 갱신되므로 ACK 이후 깨어난 지연 코루틴도 즉시 차단), ③ 1단계 조회 시점 대비 로컬 관측 `revocation:epoch` 불변(증가 시 1단계 재조회). 통과한 로컬 소켓에만 `socket.emit("message:new", result)`을 실행하고, 탈락 소켓은 즉시 `socketsJoin("revoked")` + `disconnect(true)`한다.
+     - **완전 공개 방 예외 허용 범위(명시적 구분)**: 비로그인 게스트 프리뷰로 누구나 열람 가능한 완전 공개 방에 한해서만 보안·제품 합의 하에 `deliverLocal()` 원격 검증 대신 `io.to("conversation:<roomId>").except(["pending", "revoked", ...지난 만료 버킷]).emit("message:new", result)` 직접 방 브로드캐스트(수 ms 비동기 전파 지연 허용)를 선택 적용할 수 있다. 이때 **`O(1)`은 서버의 브로드캐스트 API 호출 및 방 단위 패킷 인코딩 횟수이지, 실제 수신자 $N$명에게 프레임을 전달하는 전체 네트워크·소켓 I/O 팬아웃 비용($O(N)$)이 아니다.** 발신자 `message:send` 경로는 방 공개 여부와 무관하게 DB 트랜잭션 내 세션 검증을 유지한다.
+     - **장애 복구 재동기화**: Redis 재연결, 리스 재획득 또는 릴레이 복구 시 각 노드는 새 리스를 활성화하기 **전에** `RevocationOutbox`의 최근 15분(`revokedAt > lastSyncedAt`) 분량을 PostgreSQL에서 증분 재동기화해 누락된 폐기 패밀리를 일괄 `socketsJoin("revoked")` + `disconnectSockets(true)`한다.
    - **필수 검증 테스트 (Phase 1 완료 게이트)**:
-     - ① **교차 노드 폐기 경쟁 테스트**: A 노드에서 로그아웃/토큰 재사용 폐기 직후(1~10ms 창) B 노드에서 `message:send` 발생 시 폐기 세션의 메시지 수신 0건 검증.
-     - ② **Redis 장애·부분 실패 테스트**: DB 폐기 커밋 성공 직후 Redis 쓰기/구독 장애 주입 시 Outbox 재전파 및 fail-closed DB 폴백 검증(기존 `mark-overwrite`·`unmark-ownership` 동시성 테스트의 다중 노드 확장 포함).
-     - ③ **롤링 배포·스트림 트리밍 실패 테스트**: 다중 API 노드 롤링 배포 및 Redis Streams `maxLen` 트리밍 초과/`socket.recovered === false` 강제 유도 시 클라이언트 DB 증분 재동기화(`after` 커서)로 누락 0건 복원 검증.
+     - ① **Outbox 릴레이 중단 + 정상 Redis 연결 주입 테스트**: Redis 서버와 B 노드의 구독 연결은 정상 유지한 채 Outbox 릴레이 워커만 강제 정지/지연시킨 상태에서, A 노드 폐기 직후 B 노드가 비공개 방 메시지를 전송할 때 Step 1 선행 펜싱·`revocation:fence` 배리어 및 릴레이 워터마크 만료 → fail-closed DB 폴백으로 폐기 세션 수신 0건 검증.
+     - ② **검증 완료 직후–`emit` 직전 폐기 커밋 경합 테스트**: B 노드의 `deliverLocal()` 1단계 비동기 검증 완료 직후·2단계 동기 `emit` 직전에 인위적 지연(단기 지연 및 리스 TTL 초과 정지 2종)을 주입하고 그 틈에 A 노드에서 폐기를 완료($T_{\text{revoke}}$)하는 경합을 무작위 순서로 1,000회 반복 실행해, 동기 `revokedFamilies` 차단 및 배송 리스 만료 fail-closed로 $T_{\text{revoke}}$ 이후 폐기 세션 수신 0건 검증.
+     - ③ **마지막 메시지 `emit` 실패·무후속·무재전송·연결 유지 테스트**: 발신자 `message:send`의 DB 저장 성공 직후 서버 `emit`만 강제 실패시키고 발신자 재전송·후속 메시지·수신자 재연결이 모두 없는 상태에서, `MessageOutbox` 재발행 및 활성 탭 주기적 `lastSeq` 고수위 비교로 수신자 화면에 마지막 메시지가 유한 시간(≤ 30초) 내 정확히 1회 복원됨을 검증.
+     - ④ **Redis 장애·부분 실패 & 동시성 테스트**: DB 폐기 커밋 성공 + Redis 완전 단절 시 fail-closed DB 폴백과 재연결 후 15분 증분 재동기화 검증, Step 1 선행 펜싱 후 DB 롤백 시 `mark-overwrite`·`unmark-ownership` 다중 노드 동시성 검증.
+     - ⑤ **롤링 배포·스트림 트리밍 실패·대형 공백 테스트**: 다중 API 노드 롤링 배포 및 Redis Streams `maxLen` 트리밍 초과/`socket.recovered === false` 강제 유도 후 PR #1 B2 표 기준(공백 100·250·600건) `afterSeq` 재동기화로 경계 표시 없는 누락 0건 복원 검증.
 3. **구독(Room Join) 스케일링 및 분산 Rate Limiting**
    - 사용자가 수백 개 방에 참여할 경우 `setupConnection`에서 모든 방을 순차 join하는 대신, **현재 열람 중인 활성 방(1~N개)만 `conversation:<roomId>`에 구독**하고, 나머지 방의 배지·미리보기 갱신은 개인 채널 `user:<userId>`로 경량 요약 이벤트만 푸시한다.
    - `hono-rate-limiter`와 Socket.IO 이벤트 제한을 **Redis Sliding Window** 저장소로 통합해 전 노드가 동일한 한도를 공유한다.
@@ -355,7 +383,7 @@ flowchart TB
 3. **클라이언트 스토리지 축출(Eviction) 대비 복구 및 멀티 탭 코디네이션** [WD7, MDN6, MDN7]
    - **현행 공백**: Phase 1의 IndexedDB 오프라인 캐시·아웃박스 큐 및 Phase 3의 MLS E2EE 키는 브라우저 디스크 압박 시 LRU 기반 **Best-effort 축출(Eviction)**로 예고 없이 삭제될 수 있으며, 사용자가 모아를 다중 탭으로 열 경우 중복 Socket.IO 연결·리프레시 토큰 회전 레이스·IndexedDB 쓰기 충돌이 발생한다.
    - **적용 방안**: [MDN Storage quotas and eviction criteria](https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria)에 따라 `navigator.storage.estimate()`로 저장소 점유율을 감시하고 **[`navigator.storage.persist()`](https://developer.mozilla.org/en-US/docs/Web/API/StorageManager/persist)** 승격을 요청하되, **`persist()`는 브라우저 휴리스틱(설치·참여도 등)이나 사용자 거절로 `false`를 반환할 수 있고 수동 사이트 데이터 삭제도 막지 못하므로 데이터 보존의 보장으로 취급하지 않는다** [WD7, MDN6]. 따라서 다음 실패·복구 경로를 필수로 설계한다.
-     - **오프라인 캐시·아웃박스 복구**: 오프라인 메시지 캐시는 언제든 서버 DB에서 재구축할 수 있는 휘발성 계층으로 취급한다. `persist()` 거부·축출·`QuotaExceededError`로 미전송 아웃박스가 유실되거나 기록에 실패하면 즉시 UI에 실패 상태를 알리고, 재연결 시 PostgreSQL 기준 증분 재동기화(`after` 커서)와 PR #1(B1) `clientId` 멱등 재전송으로 정합성을 복구한다.
+     - **오프라인 캐시·아웃박스 복구**: 오프라인 메시지 캐시는 언제든 서버 DB에서 재구축할 수 있는 휘발성 계층으로 취급한다. `persist()` 거부·축출·`QuotaExceededError`로 미전송 아웃박스가 유실되거나 기록에 실패하면 즉시 UI에 실패 상태를 알리고, 재연결 시 PostgreSQL 기준 증분 재동기화(`afterSeq` 커서, PR #1 B2)와 `MessageSendKey`(7일 유지, PR #1 B1) `clientId` 멱등 재전송으로 정합성을 복구한다. 오프라인 아웃박스의 자동 재전송 보관 상한도 `MessageSendKey`와 동일한 **7일**로 맞추고, 7일 초과 미전송 항목은 만료 상태로 전환해 사용자 명시적 재전송(신규 `clientId`)만 허용한다.
      - **Phase 3 E2EE 키 백업·복구(필수 전제)**: `persist()`가 거부되거나 IndexedDB가 초기화되더라도 대화 복구가 가능하도록 **사용자 패스프레이즈/복구 키 기반 암호화 서버 백업 및 타 기기 교차 검증 재동기화**를 E2EE 활성화의 필수 요건으로 두고, `persist()` 거부·미백업 상태에서는 지속적 백업 경고를 노출한다.
      - **멀티 탭 코디네이션**: PR #1(A1)의 인증 직렬화를 확장해 **[Broadcast Channel API](https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API)**로 로그인/로그아웃·읽음 커서·아웃박스 상태를 전 탭에 즉시 동기화하고, **[Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)**로 토큰 회전 및 IndexedDB 동기화 임계 구역을 직렬화(고부하 시 단일 리더 탭 소켓 공유 검토)한다 [MDN7].
 4. **모던 웹 보안 심층 방어: Trusted Types, 임베드 격리, Web Crypto & Cross-Origin Isolation** [WD12, WD13, MDN8, MDN11, MDN12, MDN13]
@@ -391,8 +419,8 @@ flowchart LR
   - **인력·규모 가정**: 3~6개월 일정은 백엔드 1~2명 + 프론트엔드 1명(전담 **2~3명**) 기준 산정이다. **1인 개발 체제에서는 6~9개월**을 가정하거나, 핵심 확장 기반(Phase 1-A) 이후 커뮤니티 부가 기능(스레드·리액션·R2 미디어 등)을 순차 축소·이월해야 한다.
   - **PR #1(`docs/design-improvement.md`) 선행 의존관계**: Phase 1 본격 착수 전(또는 초기 4~6주 Phase 1-A)에 PR #1의 단기 기반 작업이 선행·연계되어야 한다.
     - **인증·세션(A1·A2·B3)**: 멀티 탭 refresh 직렬화(`Web Locks` + `BroadcastChannel` + 서버 10초 유예 구간 `Session.replacedById`), 401/소켓 자동 복구, 연결 중 재인증(`auth:refresh`).
-    - **메시지 신뢰성(B1·B2)**: `Message.clientId` + `(senderId, clientId)` 멱등 전송 및 재전송 큐, `GET /api/rooms/:id/messages?after=...` DB 기준 증분 재동기화.
-    - **보안·관측성·확장 추상화(D1·D4·E3·F7·H1)**: 전송/방 생성/가입 Rate Limit, Strict CSP(Report-Only → Enforce), `web-vitals` RUM(LCP·INP·CLS) 수집, 기본 접근성(문서 제목·포커스·`prefers-reduced-motion`), 상태 저장소 인터페이스(`RevocationStore`·`RateLimitStore`·`Broadcaster`) 분리.
+    - **메시지 신뢰성(B1·B2)**: 비파티션 별도 테이블 **`MessageSendKey`**(`PRIMARY KEY (senderId, clientId)`, **7일 유지**), 방 내 순번(`Room.lastSeq`, `Message.seq`), `session:ready { rooms: [{ roomId, lastSeq }] }` 및 **`GET /api/rooms/:id/messages?afterSeq=<seq>&limit=100`** 증분 재동기화(공백 0~100건 1회·101~500건 최대 5회·501건 이상 최신 500건+경계).
+    - **보안·관측성·확장 추상화(D1·D4·E1·E3·F7·H1)**: 전송/방 생성/가입 Rate Limit, Strict CSP(Report-Only → Enforce; 메인 앱 `frame-ancestors 'none'` vs Phase 3 임베드 전용 응답 분리), 단일 노드 동기 제외 방(`pending`/`revoked`/`exp:<버킷>`), `web-vitals` RUM(LCP·INP·CLS) 수집, 기본 접근성(문서 제목·포커스·`prefers-reduced-motion`), 상태 저장소 인터페이스(`RevocationStore`·`RateLimitStore`·`Broadcaster`) 분리.
   - **DB(SQLite → PostgreSQL) 및 Redis 전환 트리거 조건 (PR #1 C7·H1 연계)**: 초기 소규모 검증 단계에서는 PR #1 C7의 SQLite WAL + H1 추상화로 운영 단순성을 유지하되, 아래 조건 중 하나 이상 충족 시 전환을 실행한다.
     1. **다중 API 인스턴스 배포 필요**: 무중단 롤링 배포·고가용성(HA) 요구 또는 단일 노드 동시 접속 **1,500~2,000+ 소켓** 근접.
     2. **SQLite 쓰기 경합 한계 도달**: SQLite WAL 환경에서도 동시 쓰기 증가로 `SQLITE_BUSY` 또는 DB 쓰기 지연 p95 > 50ms가 반복 관측될 때.
@@ -400,14 +428,17 @@ flowchart LR
 
 | 트랙 | 핵심 이니셔티브 | 세부 실행 항목 |
 | --- | --- | --- |
-| **아키텍처·인프라** | DB·실시간 수평 확장 전환 | ① (전환 조건 충족 시) SQLite → **PostgreSQL** (`@prisma/adapter-pg`, PgBouncer) 마이그레이션(Phase 1은 비파티션 단일 테이블 유지로 PR #1 `(senderId, clientId)` 유니크 제약과 호환, UUIDv7 `id`·`MessageRepository` 추상화 선행) [D2, D6] ② **`@socket.io/redis-streams-adapter`**(TLS/ACL 격리) + `connectionStateRecovery` 활성화 및 **DB 기준 증분 재동기화(PR #1 B2)** 결합 [T1, T8] ③ `session.ts`/`socket.ts` **Transactional Outbox(`RevocationOutbox`) + Redis 폐기 레지스트리** 기반 리팩터링(수신 차단 경계 유지·장애 시 fail-closed DB 폴백, 브로드캐스트 API 호출 $O(1)$ / 네트워크 팬아웃 $O(N)$ 구분) ④ Redis 분산 Rate Limit ⑤ BullMQ 워커, OpenTelemetry 기본 계측, `measure-bundle.mjs`(200KB 실패 임계치 추가)+`lighthouserc.cjs` **CI 하드 게이트 구축** [WD1] 및 PR #1(E3) 연계 RUM Core Web Vitals(INP) 수집 [WD3] |
+| **아키텍처·인프라** | DB·실시간 수평 확장 전환 | ① (전환 조건 충족 시) SQLite → **PostgreSQL** (`@prisma/adapter-pg`, PgBouncer) 마이그레이션(Phase 1은 비파티션 `Message` 유지, PR #1 **`MessageSendKey`**(7일 유지)·`Room.lastSeq`/`Message.seq`·기존 `cuid()` 안정 ID 그대로 계승, 신규 자식 테이블에 `messageCreatedAt` 선행 추가, `MessageRepository` 추상화) [D2, D6] ② **`@socket.io/redis-streams-adapter`**(TLS/ACL 격리) + `connectionStateRecovery` 활성화, **`MessageOutbox`** 및 **`afterSeq` DB 증분 재동기화·주기적 고수위(`lastSeq`) 비교** 결합 [T1, T8] ③ `session.ts`/`socket.ts` **선행 Redis 펜싱(`revocation:epoch`) + `RevocationOutbox`·릴레이 워터마크 감시(fail-closed DB 폴백) + 각 노드 `deliverLocal()` 로컬 송신 게이트** 리팩터링(완전 공개 방 예외 시 `emit` 호출 $O(1)$ / 네트워크 팬아웃 $O(N)$ 구분) ④ Redis 분산 Rate Limit ⑤ BullMQ 워커, OpenTelemetry 기본 계측, `measure-bundle.mjs`(200KB 실패 임계치 추가)+`lighthouserc.cjs` **CI 하드 게이트 구축** [WD1] 및 PR #1(E3) 연계 RUM Core Web Vitals(INP) 수집 [WD3] |
 | **핵심 커뮤니티 UX** | 대화 밀도와 탐색성 확보 | ① 방 탐색(커서 페이지네이션, 카테고리/태그, 방 제목 검색) ② **게스트 읽기 프리뷰**(로그인 없이 공개 방 열람·SEO 색인, 발언 시 1탭 가입) + 소셜 로그인(카카오/구글) ③ **읽음 커서(Unread 배지)**, `@멘션`, 답장/경량 스레드, 이모지 리액션, 메시지 수정/소프트 삭제 ④ 비공개·초대링크 방 지원 ⑤ 실시간 채팅 접근성 기본기(`role="log"`, `aria-live="polite"`, `inert` 포커스 관리, `prefers-reduced-motion`) [WD10, MDN10] |
-| **미디어·알림·PWA** | 모바일 웹 리텐션 확보 | ① **Cloudflare R2 Presigned URL** 이미지/파일 업로드 + WebP/AVIF 썸네일 [WD2]·EXIF 제거·`alt` 대체 텍스트 지원 [WD10] + OpenGraph 프리뷰 ② **PWA**(Manifest, Service Worker 캐싱, IndexedDB 최근 대화 오프라인 캐시·아웃박스, `StorageManager.estimate()`/`persist()` 요청 및 **거부·축출 시 UI 실패 안내·서버 재동기화 폴백**) [WD5, WD7, MDN4, MDN6] ③ **멀티 탭 동기화**(PR #1 A1 확장: `BroadcastChannel` + `Web Locks` 토큰/캐시 직렬화) [MDN7] ④ **Web Push(VAPID RFC 8292)** [W1, WD6, MDN5] + iOS 버전별(16.4~18.x / 26.0+) 홈 화면 추가 인터랙티브 온보딩 배너 [W2, W6] |
+| **미디어·알림·PWA** | 모바일 웹 리텐션 확보 | ① **Cloudflare R2 Presigned URL** 이미지/파일 업로드 + WebP/AVIF 썸네일 [WD2]·EXIF 제거·`alt` 대체 텍스트 지원 [WD10] + OpenGraph 프리뷰 ② **PWA**(Manifest, Service Worker 캐싱, IndexedDB 최근 대화 오프라인 캐시·**7일 만료 상한 아웃박스**, `StorageManager.estimate()`/`persist()` 요청 및 **거부·축출 시 UI 실패 안내·`afterSeq` 재동기화 폴백**) [WD5, WD7, MDN4, MDN6] ③ **멀티 탭 동기화**(PR #1 A1 확장: `BroadcastChannel` + `Web Locks` 토큰/캐시 직렬화) [MDN7] ④ **Web Push(VAPID RFC 8292)** [W1, WD6, MDN5] + iOS 버전별(16.4~18.x / 26.0+) 홈 화면 추가 인터랙티브 온보딩 배너 [W2, W6] |
 | **신뢰·안전(기본)** | 클린 공개 방 운영 기반 | ① 방장/관리자/모더레이터 RBAC ② 슬로우 모드, 금칙어 필터, 유저 뮤트/강퇴 ③ 신고·차단·임시 숨김 및 `AuditLog` 기록 ④ Nonce/Hash 기반 **Strict CSP**(PR #1 D4 확장) 및 첨부파일 분리 도메인 서빙 [WD12, MDN12] |
 
 - **성공 지표 및 가드레일**:
   - 동시 접속 5,000+ 소켓 부하 테스트에서 메시지 전송→수신 p95 < 150ms.
-  - **신뢰성·보안 검증 게이트**: ① 다중 API 노드 롤링 배포 및 Redis Streams `maxLen` 트리밍·복구 실패(`socket.recovered === false`) 강제 유도 테스트에서 **DB 증분 재동기화 결합 기준 메시지 누락 0건**, ② 교차 노드 세션 폐기 경쟁 테스트(1~10ms 창) 수신 0건 및 Redis 장애 주입 시 fail-closed DB 폴백 통과.
+  - **신뢰성·보안 검증 게이트**:
+    - ① **Outbox 릴레이 중단 + 정상 Redis 연결 주입 테스트** 및 **검증 완료 직후–`emit` 직전 폐기 커밋 경합 테스트(1,000회 무작위 반복)**에서 폐기 경계 이후 비공개 방 수신 0건 통과(Redis 완전 단절 시 fail-closed DB 폴백 포함).
+    - ② **마지막 메시지 `emit` 실패·무후속·무재전송·연결 유지 테스트**에서 `MessageOutbox` 재발행 및 활성 탭 주기적 `lastSeq` 고수위 비교를 통해 유한 시간(≤ 30초) 내 정확히 1회 복원 통과.
+    - ③ 다중 API 노드 롤링 배포 및 Redis Streams `maxLen` 트리밍·복구 실패(`socket.recovered === false`) 강제 유도 시 PR #1 B2 기준(공백 100·250·600건) **`afterSeq` DB 증분 재동기화로 경계 표시 없는 누락 0건** 통과.
   - **성능·품질 가드레일 유지**: CI 하드 게이트(`measure-bundle.mjs` 초기 JS gzip < 200KB, 미디어 뷰어·이모지 피커·스레드 패널 모두 동적 `import()`) [WD1, WD2, MDN1], `lighthouserc.cjs` 모바일 Lighthouse 성능·접근성 ≥ 0.9, 실사용자(RUM) **INP ≤ 200ms (p75)** [WD3], Baseline 기반 Feature Detection 폴백 준수 [WD14, MDN14].
   - 공개 링크 유입 방문자 → 가입·첫 발언 전환율 ≥ 15%, 7일 리텐션(D7) ≥ 25%.
 
@@ -436,8 +467,8 @@ flowchart LR
 | --- | --- | --- |
 | **실시간 멀티모달** | 경량 음성 허들 & AI 회의록 | ① **LiveKit WebRTC SFU** 연동 경량 보이스 룸/허들(필요 시점에만 지연 로드, 표준 WebRTC API 및 선택형 Encoded Transforms 음성 E2EE 연계) [WD8, MDN8] ② LiveKit Egress + R2 녹음 → 실시간 STT 및 AI 회의록/액션아이템 자동 발행 |
 | **차세대 프라이버시** | 선택형 MLS E2EE | ① 1:1 비밀 DM 및 비공개 그룹에 **IETF MLS(RFC 9420)** 기반 E2EE 선택 도입(`OpenMLS` WASM + **Web Crypto API** 비추출 `CryptoKey` + `navigator.storage.persist()` 보조 요청; 멀티스레드 WASM 필요 시 `COOP`/`COEP` 교차 출처 격리 검증) [WD7, WD13, MDN6, MDN11, MDN13] ② `persist()` 거부·데이터 초기화에 대비한 **암호화 키 백업(패스프레이즈/복구 키) 및 타 기기 재동기화 복구 UX** 필수 제공, "E2EE 방에서는 AI 요약/서버 검색 비활성" 투명 고지(공개 방과 명확 분리) |
-| **플랫폼·생태계 & 수익화** | B2B2C 임베드 및 Pro 플랜 | ① **웹사이트 임베드 위젯 / JS SDK** (온라인 강의·컨퍼런스·뉴스레터·SaaS에 5줄 코드로 삽입, SSO 연동, `<iframe sandbox>`·`Permissions-Policy`·`postMessage` 출처 검증 강제) [WD13, MDN13] ② **MCP(Model Context Protocol) / AI 에이전트 플러그인 마켓**(GitHub·Notion·캘린더 자동 연동) ③ 유료화: 커뮤니티 운영자용 Pro/Team 플랜(대용량 AI 요약·커스텀 도메인·고급 모더레이션·장기 아카이빙·전용 Space) |
-| **초대규모 인프라** | 대용량·저지연 고도화 | ① `MessageIdempotency` 비파티션 테이블 분리 + `Message` 월별 Range 파티셔닝(UUIDv7 `id` 또는 `createdAt` 복합 PK) 무중단 전환 [D6] 및 콜드 스토리지 아카이빙(R2 Parquet) ② 필요 시 오타 교정 검색용 **Meilisearch** 분리 및 초고트래픽 시 ScyllaDB 등 전용 메시지 스토어 검토 ③ Socket.IO **WebTransport(HTTP/3)** 본격 활성화(WebSocket 폴백 유지) [T3, T4, MDN3] 및 멀티 리전 엣지 최적화 |
+| **플랫폼·생태계 & 수익화** | B2B2C 임베드 및 Pro 플랜 | ① **웹사이트 임베드 위젯 / JS SDK** (온라인 강의·컨퍼런스·뉴스레터·SaaS에 5줄 코드로 삽입, SSO 연동, 메인 앱 `frame-ancestors 'none'`과 분리된 전용 임베드 CSP 응답·고객사별 허용 출처 + `<iframe sandbox>`·`Permissions-Policy`·`postMessage` 출처 검증 강제) [WD13, MDN13] ② **MCP(Model Context Protocol) / AI 에이전트 플러그인 마켓**(GitHub·Notion·캘린더 자동 연동) ③ 유료화: 커뮤니티 운영자용 Pro/Team 플랜(대용량 AI 요약·커스텀 도메인·고급 모더레이션·장기 아카이빙·전용 Space) |
+| **초대규모 인프라** | 대용량·저지연 고도화 | ① PR #1 비파티션 `MessageSendKey`(7일 유지) 그대로 유지 + 기존 `cuid()` 안정 ID(`TEXT`) 불변 기반 `Message` `createdAt` 월별 Range 파티셔닝(`PRIMARY KEY (id, createdAt)`, `UNIQUE (roomId, seq, createdAt)`, 이중 쓰기·청크 백필·자식 복합 FK `DROP`/`NOT VALID`/`VALIDATE` 재구축·역방향 이중 쓰기 롤백 7단계 전환) [D6] 및 콜드 스토리지 아카이빙(R2 Parquet) ② 필요 시 오타 교정 검색용 **Meilisearch** 분리 및 초고트래픽 시 ScyllaDB 등 전용 메시지 스토어 검토 ③ Socket.IO **WebTransport(HTTP/3)** 본격 활성화(WebSocket 폴백 유지) [T3, T4, MDN3] 및 멀티 리전 엣지 최적화 |
 
 - **단계 전환(Go/No-Go) 의사결정 게이트**:
   - **Phase 1 → Phase 2**: 월간 활성 커뮤니티(최소 주 50건 이상 메시지 발생) 100개 이상 확보 및 수평 확장 인프라 안정화 완료.
@@ -465,7 +496,7 @@ flowchart LR
 - [`app/README.md`](../app/README.md), [`app/lighthouserc.cjs`](../app/lighthouserc.cjs), [`app/scripts/measure-bundle.mjs`](../app/scripts/measure-bundle.mjs) — 로컬 Lighthouse 기준(모바일 390×844, 성능·접근성 ≥ 0.9), 프로덕션 초기 JS gzip 번들 실측치(<200KB, 현재 CI 강제 미구성)
 - [`app/apps/api/api-spec.md`](../app/apps/api/api-spec.md) — REST/Socket.IO API 계약 및 입력 제한
 - [`app/apps/api/prisma/schema.prisma`](../app/apps/api/prisma/schema.prisma), [`app/apps/api/src/lib/db.ts`](../app/apps/api/src/lib/db.ts), [`app/apps/api/src/lib/session.ts`](../app/apps/api/src/lib/session.ts), [`app/apps/api/src/ws/socket.ts`](../app/apps/api/src/ws/socket.ts), [`app/apps/api/src/services/room.service.ts`](../app/apps/api/src/services/room.service.ts) — 현행 스키마·세션 폐기·소켓 브로드캐스트 구조 실측
-- PR #1 `docs/design-improvement.md` (단기 개선 트랙) — A1·A2·B3(인증·멀티탭 refresh·연결 중 재인증), B1·B2(`(senderId, clientId)` 멱등성·`after` 증분 재동기화), C7(SQLite WAL), D1·D4(Rate Limit·Strict CSP), E3(`web-vitals` RUM), F7(기본 접근성), H1(상태 저장소 추상화) 선행 의존 연계
+- PR #1 `docs/design-improvement.md` (단기 개선 트랙 — Canonical 선행 계약) — A1·A2·B3(인증·멀티탭 refresh·연결 중 재인증), B1·B2(비파티션 `MessageSendKey` 7일 유지·`Room.lastSeq`/`Message.seq`·`session:ready`·`afterSeq` 증분 재동기화 및 대형 공백 처리 기준), C7(SQLite WAL), D1·D4(Rate Limit·Strict CSP 및 임베드 전용 `frame-ancestors` 분리), E1(단일 노드 동기 제외 방), E3(`web-vitals` RUM), F7(기본 접근성), H1(상태 저장소 추상화) 선행 의존 연계
 
 ### 모던 웹 플랫폼 가이드 (web.dev / MDN Web Docs)
 
