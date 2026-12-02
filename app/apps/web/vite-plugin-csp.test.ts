@@ -35,11 +35,16 @@ function directive(policy: string, name: string): string {
 }
 
 describe("hardenHtml", () => {
-  it("엔트리 module 스크립트를 인라인 로더로 바꾸고 src는 로더 안에만 남긴다", () => {
+  it("엔트리 module 스크립트를 없애고 src는 </body> 직전 인라인 로더 안에만 남긴다", () => {
     const { html } = hardenHtml(builtHtml);
     expect(html).not.toMatch(/<script[^>]*src=/);
     expect(html).toContain('s.src="/assets/index-abc123.js"');
     expect(html).toContain('<link rel="modulepreload"');
+    // Inserted last in <body>: parsed after <div id="root">, so the app never starts before it.
+    expect(html.indexOf('<div id="root">')).toBeLessThan(
+      html.indexOf('s.src="/assets/index-abc123.js"'),
+    );
+    expect(html).toMatch(/<script>[^<]*<\/script>\s*<\/body>/);
   });
 
   it("해시는 실제 인라인 스크립트 내용의 SHA-256과 일치한다", () => {
@@ -92,13 +97,14 @@ describe("buildWebPolicy", () => {
     expect(document).toContain("style-src 'self'");
   });
 
-  it("같은 출처 API면 'self'와 ws/wss, 따로 있으면 그 출처와 소켓만 허용한다", () => {
+  it("같은 출처 API면 'self'만(호스트 없는 ws:/wss: 없이), 따로 있으면 그 출처와 소켓만 허용한다", () => {
     const same = buildWebPolicy({
       scriptHashes: hashes,
       apiOrigin: "",
       frameAncestors: [],
     }).document;
-    expect(directive(same, "connect-src")).toBe("connect-src 'self' ws: wss:");
+    expect(directive(same, "connect-src")).toBe("connect-src 'self'");
+    expect(same).not.toMatch(/\bwss?:(\s|;|$)/);
     const separate = buildWebPolicy({
       scriptHashes: hashes,
       apiOrigin: "https://api.example.com/",
@@ -133,7 +139,9 @@ describe("buildHeaderConfig", () => {
 
   it("report-only: 전체 정책은 Report-Only, frame-ancestors는 강제 헤더", () => {
     const main = find(buildHeaderConfig(options, ["'sha256-A'"]), mainSource);
-    expect(main["Content-Security-Policy"]).toBe("frame-ancestors 'none'");
+    expect(main["Content-Security-Policy"]).toMatch(
+      /^frame-ancestors 'none'; report-uri /,
+    );
     expect(main["Content-Security-Policy-Report-Only"]).toContain(
       "script-src 'sha256-A'",
     );
@@ -162,8 +170,8 @@ describe("buildHeaderConfig", () => {
 
   it("임베드 규칙은 비어 있으면 'none'이고, 허용 출처를 넣어도 메인 앱은 완화되지 않는다", () => {
     const empty = buildHeaderConfig(options, []);
-    expect(find(empty, embedSource)["Content-Security-Policy"]).toBe(
-      "frame-ancestors 'none'",
+    expect(find(empty, embedSource)["Content-Security-Policy"]).toMatch(
+      /^frame-ancestors 'none'(;|$)/,
     );
     const reserved = buildHeaderConfig(
       {
@@ -181,6 +189,42 @@ describe("buildHeaderConfig", () => {
     );
     expect(find(reserved, mainSource)["Content-Security-Policy"]).not.toContain(
       "c.example",
+    );
+  });
+
+  it("모든 정책이 report-uri, report-to를 담고 Reporting-Endpoints 헤더가 같은 경로를 가리킨다", () => {
+    for (const cspMode of ["report-only", "enforce"] as const) {
+      const main = find(
+        buildHeaderConfig({ ...options, cspMode }, ["'sha256-A'"]),
+        mainSource,
+      );
+      expect(main["Reporting-Endpoints"]).toBe(
+        'csp-endpoint="/api/csp-report"',
+      );
+      for (const name of [
+        "Content-Security-Policy",
+        "Content-Security-Policy-Report-Only",
+      ])
+        if (main[name]) {
+          expect(main[name]).toContain("report-uri /api/csp-report");
+          expect(main[name]).toContain("report-to csp-endpoint");
+        }
+    }
+  });
+
+  it("API가 다른 출처면 보고 경로도 그 출처의 절대 URL이다", () => {
+    const main = find(
+      buildHeaderConfig(
+        { ...options, apiOrigin: "https://api.example.com" },
+        [],
+      ),
+      mainSource,
+    );
+    expect(main["Reporting-Endpoints"]).toBe(
+      'csp-endpoint="https://api.example.com/api/csp-report"',
+    );
+    expect(main["Content-Security-Policy-Report-Only"]).toContain(
+      "report-uri https://api.example.com/api/csp-report;",
     );
   });
 

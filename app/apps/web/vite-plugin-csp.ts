@@ -49,11 +49,23 @@ function toOrigin(value: string, what: string): string {
   return origin;
 }
 
+// Same origin: `'self'` already covers ws/wss to the same host (CSP3), so no host-less `ws:`/`wss:`
+// that would let injected code open a socket anywhere. Safari releases before 15.4 and other
+// browsers that predate that rule do not match ws(s) against `'self'`; for them set VITE_API_ORIGIN.
 function connectSources(apiOrigin: string): string[] {
-  if (!apiOrigin) return ["'self'", "ws:", "wss:"];
+  if (!apiOrigin) return ["'self'"];
   const origin = toOrigin(apiOrigin, "VITE_API_ORIGIN");
   const socket = origin.replace(/^http/, "ws");
   return [origin, socket];
+}
+
+// Violation reports go to the API (apps/api/src/lib/securityHeaders.ts `cspReportPath`).
+const reportPath = "/api/csp-report";
+const reportGroup = "csp-endpoint";
+function reportUrl(apiOrigin: string): string {
+  return apiOrigin
+    ? `${toOrigin(apiOrigin, "VITE_API_ORIGIN")}${reportPath}`
+    : reportPath;
 }
 
 function frameAncestorsFor(origins: readonly string[]): string[] {
@@ -68,11 +80,14 @@ function scriptSources(hashes: readonly string[]): string[] {
   return [...hashes, "'strict-dynamic'", "'unsafe-inline'", "https:"];
 }
 
+// `document` is the policy without `frame-ancestors`, `frameAncestors` the enforced-only part
+// and `enforced` both together. Every variant names the report endpoint, so violations of the
+// Report-Only policy and blocked framing end up in the same log.
 export function buildWebPolicy(options: {
   scriptHashes: readonly string[];
   apiOrigin: string;
   frameAncestors: readonly string[];
-}): { document: string; frameAncestors: string } {
+}): { document: string; frameAncestors: string; enforced: string } {
   const frameAncestors = `frame-ancestors ${frameAncestorsFor(options.frameAncestors).join(" ")}`;
   const directives = [
     "default-src 'none'",
@@ -86,7 +101,15 @@ export function buildWebPolicy(options: {
     "object-src 'none'",
     "base-uri 'none'",
   ];
-  return { document: directives.join("; "), frameAncestors };
+  const reporting = [
+    `report-uri ${reportUrl(options.apiOrigin)}`,
+    `report-to ${reportGroup}`,
+  ];
+  return {
+    document: [...directives, ...reporting].join("; "),
+    frameAncestors: [frameAncestors, ...reporting].join("; "),
+    enforced: [...directives, frameAncestors, ...reporting].join("; "),
+  };
 }
 
 function rule(
@@ -104,7 +127,7 @@ function rule(
   // from day one; the rest of the policy follows CSP_MODE.
   const csp: Record<string, string> =
     options.cspMode === "enforce"
-      ? { [cspHeader]: `${policy.document}; ${policy.frameAncestors}` }
+      ? { [cspHeader]: policy.enforced }
       : {
           [cspHeader]: policy.frameAncestors,
           [cspReportOnlyHeader]: policy.document,
@@ -113,6 +136,7 @@ function rule(
     source,
     headers: {
       ...csp,
+      "Reporting-Endpoints": `${reportGroup}="${reportUrl(options.apiOrigin)}"`,
       "Strict-Transport-Security": `max-age=${options.hstsMaxAge}`,
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -176,8 +200,14 @@ export function hardenHtml(html: string): {
     throw new Error(
       `Expected exactly one module entry script in index.html, found ${entries.length}`,
     );
+  if (!html.includes("</body>"))
+    throw new Error("index.html needs a </body> to place the entry loader");
+  // The loader goes last in <body>. A module script created from <head> is async and can run
+  // before the parser has reached <div id="root">; here the root is always parsed already.
   const loader = `(()=>{const s=document.createElement("script");s.type="module";s.src=${JSON.stringify(entries[0][1])};document.head.append(s)})()`;
-  const result = html.replace(entryScript, () => `<script>${loader}</script>`);
+  const result = html
+    .replace(entryScript, "")
+    .replace("</body>", () => `<script>${loader}</script>\n</body>`);
   const scriptHashes = [...result.matchAll(inlineScript)]
     .filter((match) => !/\bsrc=/.test(match[0].slice(0, match[0].indexOf(">"))))
     .map((match) => sha256Source(match[1]));
