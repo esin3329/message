@@ -7,7 +7,7 @@ import {
   signIn,
 } from "../support/pages.js";
 import {
-  expireAccessTokenOnNextRoomsRequest,
+  expireAccessTokenOnNextRoomDetail,
   failRefresh,
   observeRefresh,
 } from "../support/faults.js";
@@ -26,7 +26,7 @@ test("액세스 토큰이 만료되어 401을 받으면 한 번 갱신한 뒤 �
   await createRoom(page, roomName);
   await backToRoomList(page);
   const refreshes = observeRefresh(context);
-  const rooms = await expireAccessTokenOnNextRoomsRequest(page);
+  const rooms = await expireAccessTokenOnNextRoomDetail(page);
 
   await openRoomFromList(page, roomName);
 
@@ -52,7 +52,7 @@ test("서버가 세션을 거부하면(401) 한 번만 시도하고 /login?reaso
   await backToRoomList(page);
   const refreshes = observeRefresh(context);
   await failRefresh(context, ["401"]);
-  await expireAccessTokenOnNextRoomsRequest(page);
+  await expireAccessTokenOnNextRoomDetail(page);
 
   await clickOpenRoom(page, roomName);
 

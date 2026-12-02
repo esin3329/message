@@ -12,7 +12,7 @@ import {
   waitForRealtimeLoss,
 } from "../support/pages.js";
 import {
-  expireAccessTokenOnNextRoomsRequest,
+  expireAccessTokenOnNextRoomDetail,
   failRefresh,
   observeRefresh,
   type RefreshFault,
@@ -76,7 +76,7 @@ for (const { title, fault } of passingFaults)
     await backToRoomList(page);
     const refreshes = observeRefresh(context);
     await failRefresh(context, [fault, fault]);
-    const rooms = await expireAccessTokenOnNextRoomsRequest(page);
+    const rooms = await expireAccessTokenOnNextRoomDetail(page);
 
     await openRoomFromList(page, roomName);
 

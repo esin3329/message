@@ -15,6 +15,7 @@ import {
   saveMessage,
 } from "../services/room.service.js";
 import type {
+  AuthRefreshResult,
   ChatMessage,
   ClientToServerEvents,
   InterServerEvents,
@@ -297,10 +298,15 @@ export function attachSocketServer(
     payload: unknown,
     ack: unknown,
   ): Promise<void> {
-    const answer =
+    // A test may omit the ack callback; the swap still happens and the socket is dropped.
+    const answer: (result: AuthRefreshResult | {
+      error: { code: string; message: string };
+    }) => void =
       typeof ack === "function"
-        ? ack
-        : (_result: unknown): void => undefined;
+        ? (ack as (result: AuthRefreshResult | {
+            error: { code: string; message: string };
+          }) => void)
+        : () => undefined;
     let claims: VerifiedAccessToken;
     try {
       const parsed = authRefreshSchema.safeParse(payload);

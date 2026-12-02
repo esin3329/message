@@ -8,10 +8,8 @@ import { Link, useNavigate } from "react-router";
 import { api } from "../api";
 import { useAuth } from "../hooks/AuthContext";
 import { ThemeToggle } from "../components/Inputs";
-import {
-  RoomListItem,
-  useLoadMoreSentinel,
-} from "../components/RoomListItem";
+import { RoomListItem } from "../components/RoomListItem";
+import { useLoadMoreSentinel } from "../hooks/useLoadMoreSentinel";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { rateLimitMessage } from "../rateLimitMessage";
@@ -184,7 +182,7 @@ export default function RoomListPage(): ReactElement {
               </div>
             ))}
             {mineQuery.hasNextPage && (
-              <div className="load-more" ref={mineSentinel.ref}>
+              <div className="load-more" ref={mineSentinel}>
                 {mineQuery.isFetchingNextPage ? (
                   <p className="empty-state">불러오는 중…</p>
                 ) : (
@@ -263,7 +261,7 @@ export default function RoomListPage(): ReactElement {
               </div>
             ))}
             {browseQuery.hasNextPage && (
-              <div className="load-more" ref={browseSentinel.ref}>
+              <div className="load-more" ref={browseSentinel}>
                 {browseQuery.isFetchingNextPage ? (
                   <p className="empty-state">불러오는 중…</p>
                 ) : (
