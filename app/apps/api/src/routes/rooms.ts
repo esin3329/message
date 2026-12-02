@@ -3,6 +3,7 @@ import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
 import { getRealtimeServer } from "../lib/realtime.js";
 import { ApiError, errorBody } from "../lib/errors.js";
+import { limitRequests, roomCreateLimiter } from "../lib/rateLimit.js";
 import { requireAuth, type AuthVariables } from "../middleware/auth.js";
 import {
   createRoom,
@@ -36,10 +37,16 @@ const messageCursor = zValidator("query", cursorSchema, (result, c) => {
     );
 });
 
+// D1: ten room creations per hour per user.
+const roomCreateLimit = limitRequests<{ Variables: AuthVariables }>(
+  roomCreateLimiter,
+  (c) => c.get("userId"),
+);
+
 const rooms = new Hono<{ Variables: AuthVariables }>()
   .use("*", requireAuth)
   .get("/", async (c) => c.json(await listRooms(c.get("userId"))))
-  .post("/", roomName, async (c) => {
+  .post("/", roomName, roomCreateLimit, async (c) => {
     const userId = c.get("userId");
     const room = await createRoom(userId, c.req.valid("json").name.trim());
     getRealtimeServer()
