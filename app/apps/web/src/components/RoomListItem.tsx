@@ -22,7 +22,7 @@ export function RoomListItem({
           {room.memberCount}명 참여 ·{" "}
           {new Date(room.createdAt).toLocaleDateString("ko-KR")}
         </small>
-        {room.createdBy && <p>만든 사람 {room.createdBy.username}</p>}
+        {room.createdBy && <small>만든 사람 {room.createdBy.username}</small>}
         {mine && room.lastMessage && (
           <small className="room-preview">
             {room.lastMessage.sender.username}: {room.lastMessage.text}
