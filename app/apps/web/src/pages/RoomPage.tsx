@@ -65,7 +65,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [readSeq, setReadSeq] = useState<number | null>(null);
   // The entry position, frozen at arrival: the divider appears once per visit (above what was
   // unread on arrival) and does not flicker while later marks advance.
-  const entryReadSeq = useRef(0);
+  const [entryReadSeq, setEntryReadSeq] = useState(0);
   const entryReadSet = useRef(false);
   const [atBottom, setAtBottom] = useState(true);
   const [documentVisible, setDocumentVisible] = useState(true);
@@ -128,7 +128,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     if (!room || entryReadSet.current) return;
     entryReadSet.current = true;
     const start = room.lastRead ? room.lastRead.seq : 0;
-    entryReadSeq.current = start;
+    setEntryReadSeq(start);
     setReadSeq(start);
   }, [room]);
   const messagesQuery = useInfiniteQuery({
@@ -230,17 +230,17 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         marked.splice(index, 0, { key: `boundary:${boundary.belowSeq}`, kind: "boundary" });
     }
     if (
-      entryReadSeq.current >= 1 &&
+      entryReadSeq >= 1 &&
       readSeq !== null &&
-      readSeq <= entryReadSeq.current
+      readSeq <= entryReadSeq
     ) {
       const index = marked.findIndex(
-        (row) => row.kind === "message" && row.message.seq > entryReadSeq.current,
+        (row) => row.kind === "message" && row.message.seq > entryReadSeq,
       );
       if (index >= 0) marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
     return marked;
-  }, [messages, queue.items, roomId, userId, username, boundary, readSeq]);
+  }, [messages, queue.items, roomId, userId, username, boundary, readSeq, entryReadSeq]);
   const hasMore = Boolean(messagesQuery.hasNextPage);
   const fetchOlderPage = messagesQuery.fetchNextPage;
 
