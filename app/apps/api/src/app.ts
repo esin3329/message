@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { cors } from "hono/cors";
-import { secureHeaders } from "hono/secure-headers";
+import { env } from "./lib/env.js";
+import { apiSecurityHeaders } from "./lib/securityHeaders.js";
 import { errorBody, ApiError } from "./lib/errors.js";
 import auth from "./routes/auth.js";
 import { allowedOrigins } from "./lib/constants.js";
@@ -16,7 +17,7 @@ const routes = new Hono()
       allowHeaders: ["Content-Type", "Authorization"],
     }),
   )
-  .use("*", secureHeaders({ crossOriginResourcePolicy: "cross-origin" }))
+  .use("*", apiSecurityHeaders(env))
   .route("/api/auth", auth)
   .route("/api/rooms", rooms)
   .get("/api/health", (c) => c.json({ status: "ok" }));
