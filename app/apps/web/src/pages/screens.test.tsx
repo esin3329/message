@@ -1,0 +1,133 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "../hooks/ThemeContext";
+import { resetInitialScreenForTests } from "../hooks/useFocusOnMount";
+import LoginPage from "./LoginPage";
+import RoomListPage from "./RoomListPage";
+import RoomPage from "./RoomPage";
+
+const { login, roomsGet, messagesGet } = vi.hoisted(() => ({
+  login: vi.fn(),
+  roomsGet: vi.fn(),
+  messagesGet: vi.fn(),
+}));
+
+vi.mock("../hooks/AuthContext", () => ({
+  useAuth: () => ({
+    user: { id: "user-1", username: "alice" },
+    login,
+    register: vi.fn(),
+    logout: vi.fn(),
+  }),
+}));
+vi.mock("../api", () => ({
+  api: {
+    api: {
+      rooms: Object.assign(
+        { $get: roomsGet },
+        { ":id": { messages: { $get: messagesGet } } },
+      ),
+    },
+  },
+}));
+vi.mock("../socket", () => ({
+  getSocket: () => null,
+  onNewMessage: () => () => {},
+  onSocketConnect: () => () => {},
+}));
+
+const rooms = [
+  {
+    id: "room-1",
+    name: "잡담방",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    isMember: true,
+    _count: { members: 3 },
+  },
+];
+
+function renderApp(path: string): void {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/rooms" element={<RoomListPage />} />
+            <Route path="/rooms/:roomId" element={<RoomPage />} />
+          </Routes>
+        </MemoryRouter>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("화면별 제목과 포커스", () => {
+  beforeEach(() => {
+    resetInitialScreenForTests();
+    document.title = "모아 — 메시징";
+    login.mockResolvedValue(undefined);
+    roomsGet.mockResolvedValue({ ok: true, json: async () => rooms });
+    messagesGet.mockResolvedValue({
+      ok: true,
+      json: async () => ({ messages: [], nextCursor: null }),
+    });
+  });
+  afterEach(cleanup);
+
+  it("앱이 처음 그린 화면은 제목만 바꾸고 포커스를 가로채지 않는다", () => {
+    renderApp("/login");
+    expect(document.title).toBe("로그인 — 모아");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("로그인 → 방 목록 → 방으로 전환할 때마다 제목이 바뀌고 h1으로 포커스가 이동한다", async () => {
+    const user = userEvent.setup();
+    renderApp("/login");
+    await user.type(screen.getByLabelText("사용자명"), "alice");
+    await user.type(screen.getByLabelText("비밀번호"), "correct-horse-battery");
+    await user.click(screen.getByRole("button", { name: /로그인/ }));
+
+    const listHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: "어떤 이야기를 나눌까요?",
+    });
+    expect(document.title).toBe("대화방 — 모아");
+    expect(document.activeElement).toBe(listHeading);
+
+    await user.click(await screen.findByRole("link", { name: "열기" }));
+    const roomHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: "잡담방",
+    });
+    expect(document.title).toBe("잡담방 — 모아");
+    expect(roomHeading.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(roomHeading);
+  });
+
+  it("방을 찾지 못하면 그 사실을 제목과 h1로 알린다", async () => {
+    renderApp("/rooms");
+    await screen.findByRole("heading", { level: 1 });
+    cleanup();
+
+    renderApp("/rooms/missing");
+    const heading = await screen.findByRole("heading", {
+      level: 1,
+      name: "대화방을 찾을 수 없습니다.",
+    });
+    expect(document.title).toBe("대화방을 찾을 수 없습니다 — 모아");
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+
+  it("방 정보를 불러오는 동안에는 '불러오는 중' 제목이다", () => {
+    roomsGet.mockReturnValue(new Promise(() => {}));
+    renderApp("/rooms/room-1");
+    expect(document.title).toBe("불러오는 중 — 모아");
+  });
+});

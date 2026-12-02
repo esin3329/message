@@ -2,6 +2,8 @@ import { useActionState, useState, type ReactElement } from "react";
 import { useNavigate } from "react-router";
 import { useAuth } from "../hooks/AuthContext";
 import { PasswordInput, ThemeToggle } from "../components/Inputs";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
+import { useFocusOnMount } from "../hooks/useFocusOnMount";
 
 type FormState = { error: string | null };
 const initialState: FormState = { error: null };
@@ -10,6 +12,8 @@ export default function LoginPage(): ReactElement {
   const { login, register } = useAuth();
   const [mode, setMode] = useState<"login" | "register">("login");
   const navigate = useNavigate();
+  useDocumentTitle("로그인");
+  const headingRef = useFocusOnMount<HTMLHeadingElement>();
   const [state, action, pending] = useActionState(
     async (_previous: FormState, formData: FormData): Promise<FormState> => {
       const username = String(formData.get("username") ?? "");
@@ -53,7 +57,9 @@ export default function LoginPage(): ReactElement {
         </header>
         <div className="auth-intro">
           <span className="eyebrow">MESSAGE, BETTER</span>
-          <h1>{mode === "login" ? "다시 만나 반가워요" : "함께 대화해요"}</h1>
+          <h1 ref={headingRef} tabIndex={-1}>
+            {mode === "login" ? "다시 만나 반가워요" : "함께 대화해요"}
+          </h1>
           <p>
             {mode === "login"
               ? "로그인하고 이어서 대화를 나눠보세요."
