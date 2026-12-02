@@ -17,9 +17,7 @@ export async function signIn(page: Page, account: Account): Promise<void> {
   await page.getByLabel("비밀번호", { exact: true }).fill(account.password);
   await page.getByRole("button", { name: "로그인", exact: true }).click();
   await expect(page).toHaveURL(/\/rooms$/);
-  await expect(
-    page.getByRole("heading", { name: "둘러보기" }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "둘러보기" })).toBeVisible();
 }
 
 export function roomHeading(page: Page, roomName: string): Locator {
@@ -110,17 +108,15 @@ export async function queueMessage(page: Page, text: string): Promise<void> {
 export async function backToRoomList(page: Page): Promise<void> {
   await page.getByRole("link", { name: "대화방 목록으로" }).click();
   await expect(page).toHaveURL(/\/rooms$/);
-  await expect(
-    page.getByRole("heading", { name: "둘러보기" }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "둘러보기" })).toBeVisible();
 }
 
-/** Clicks "열기" on a room you already belong to; the room page loads the list again. */
+/** Opens a joined room from its list entry. */
 export async function clickOpenRoom(page: Page, name: string): Promise<void> {
   await page
     .locator(".room-row")
-    .filter({ hasText: name })
-    .getByRole("link", { name: "열기" })
+    .filter({ has: page.getByText(name, { exact: true }) })
+    .getByRole("link")
     .click();
 }
 

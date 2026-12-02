@@ -9,21 +9,29 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `POST /api/auth/refresh`                                             | refresh cookie                                                      | rotates the refresh session; `200 { accessToken, expiresAt }` + `Set-Cookie`; reuse inside the 120 s grace window is answered, see below |
 | `POST /api/auth/logout`                                              | refresh cookie                                                      | revokes session and closes its sockets; `204`                                                                                            |
 | `GET /api/auth/me`                                                   | Bearer access JWT                                                   | `200 { user }`                                                                                                                           |
-| `GET /api/rooms?cursor&limit&sort=active\|new&q=&mine=`              | Bearer                                                              | keyset page `{ rooms: RoomListItem[], nextCursor }` (C2), see below                                                                      |
+| `GET /api/rooms?scope&sort&q&cursor&limit`                           | Bearer                                                              | keyset page `{ rooms: RoomEntry[], nextCursor }` (C2), see below                                                                         |
 | `POST /api/rooms`                                                    | `{ name }`; Bearer                                                  | `201 room`; creator joins atomically as owner (C3)                                                                                       |
 | `GET /api/rooms/:id`                                                 | Bearer                                                              | `200 RoomDetail` (C1) or `404 ROOM_NOT_FOUND`                                                                                            |
-| `PATCH /api/rooms/:id`                                               | `{ name }`; Bearer                                                  | owner only; `200 { id, name }`, non-owner `403 ROOM_FORBIDDEN` (C3)                                                                      |
-| `DELETE /api/rooms/:id`                                              | Bearer                                                              | owner only; soft delete `204`, non-owner `403` (C3)                                                                                      |
+| `PATCH /api/rooms/:id`                                               | `{ name }`; Bearer                                                  | owner only; `200 RoomDetail`, non-owner `403 ROOM_OWNER_ONLY` (C3)                                                                       |
+| `DELETE /api/rooms/:id`                                              | Bearer                                                              | owner only; soft delete `204`, non-owner `403 ROOM_OWNER_ONLY` (C3)                                                                      |
 | `POST /api/rooms/:id/members/me`                                     | Bearer                                                              | idempotent self-join, `201 { roomId, userId, joined, memberCount }`                                                                      |
-| `DELETE /api/rooms/:id/members/me`                                   | Bearer                                                              | self-leave `204`; the owner passing ownership to the oldest member (C3)                                                                  |
-| `PUT /api/rooms/:id/read`                                            | `{ messageId }`; Bearer                                             | `200 { lastReadMessageId }`; monotonic — a stale messageId keeps the position (C4)                                                       |
+| `DELETE /api/rooms/:id/members/me`                                   | Bearer                                                              | idempotent self-leave `204`; ownership passes to the oldest remaining member (C3)                                                        |
+| `PUT /api/rooms/:id/read`                                            | `{ messageId }`; Bearer                                             | `200 { lastReadMessageId, lastReadSeq }`; monotonic — a stale messageId keeps the position (C4)                                          |
 | `GET /api/rooms/:id/messages?cursor=<id>`                            | Bearer                                                              | joined users only; 30 newest-first messages and `nextCursor` (messages carry `seq`)                                                      |
 | `POST /api/csp-report`                                               | `application/csp-report` 또는 `application/reports+json`, 16KB 이하 | `204`; 인증 없음; 위반 지시어·차단 URI·문서 URI만 로그. 주소별 분당 60건                                                                 |
 | `GET /api/rooms/:id/messages?afterSeq=<n>\|beforeSeq=<n>\|limit=<n>` | Bearer                                                              | joined users only; sequence window `{ messages (seq ascending), hasMore }`, see below                                                    |
 
-`GET /api/rooms`의 쿼리: `limit` 1–100(기본 30), `sort=active`(기본, `lastMessageAt` 내림차순) 또는 `new`(생성일 내림차순), `q`(방 이름 부분 일치), `mine=true`(가입한 방만). 정렬·페이지는 `(정렬 컬럼, id)` 키셋 커서로 진행하며 `nextCursor`는 다음 페이지 시작점이다.
+방 목록 응답은 배열에서 `{ rooms, nextCursor }`로 변경했다. 마지막 페이지의 `nextCursor`는 `null`이다.
 
-`RoomListItem`: `{ id, name, createdAt, memberCount, isMember, role ("owner"|"member"|null), lastMessageAt, unreadCount, lastMessage }`. `unreadCount`(상한 99)와 `lastMessage { text 앞 80자, sender, createdAt }`는 `mine=true`일 때만 채운다. `GET /api/rooms/:id`의 `RoomDetail`는 `{ id, name, createdAt, memberCount, isMember, role, lastRead { messageId, seq } | null }`다. 삭제된 방(`deletedAt`)은 모든 방 조회에서 `404 ROOM_NOT_FOUND`로 사라진다.
+- `scope=all`이 기본값이다. `mine`은 가입한 방, `discover`는 가입하지 않은 공개 방을 반환한다.
+- `sort=active`는 활동 시각(`lastMessageAt ?? createdAt`), `sort=new`는 생성 시각 순이다. 둘 다 시각과 방 ID의 내림차순을 사용한다. 커서는 해당 정렬에 발급된 불투명 문자열이며 잘못된 값은 `400 INVALID_CURSOR`다.
+- `limit`은 1–100이며 기본값은 30이다. 선택적인 `q`는 공백을 제거한 뒤 1–80자여야 한다. 이름 부분 검색은 SQLite LIKE의 대소문자 규칙을 따르며 `%`, `_`, 백슬래시는 리터럴로 검색한다.
+
+`RoomDetail`은 `{ id, name, createdAt, memberCount, isMember, role, createdBy, lastMessageAt, unreadCount, lastReadMessageId, lastReadSeq }`다. `role`은 `"owner" | "member" | null`, `createdBy`는 `{ id, username } | null`이다. 방 이름은 중복을 허용하며 만든 사람과 참여 인원으로 방을 구별할 수 있다. 소유권을 넘겨도 만든 사람 정보는 유지된다.
+
+`RoomEntry`는 상세 필드에 최근 메시지 `lastMessage { text, sender: { id, username }, createdAt } | null`을 더한다. 미리보기는 최대 80자이며 가입한 방에만 제공한다. 미가입자는 `role`, 읽음 위치 및 미리보기가 `null`이고 `unreadCount`가 0이다. 안 읽음 수는 읽음 순번보다 뒤에 있는 다른 사용자의 메시지만 세며 99로 제한한다. 읽음 위치가 없으면 처음부터 센다. 해당 방의 메시지만 읽음 위치로 지정할 수 있고, 현재와 같거나 앞선 위치를 보내면 저장된 위치를 반환한다.
+
+마지막 멤버가 나가면 방은 빈 공개 방으로 남고, 다음 가입자가 소유자가 된다. 소유권 이전 순서는 `joinedAt`과 `userId` 오름차순이다. 삭제는 메시지와 멤버 행을 보존한다. 삭제된 방은 목록과 소켓 방별 순번에서 제외되며, 상세·가입·이력·읽음 변경은 `404 ROOM_NOT_FOUND`를 반환한다.
 
 ## 인증 토큰
 
@@ -48,6 +56,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `UNSUPPORTED_MEDIA_TYPE` | 415                    | `/api/csp-report`의 지원하지 않는 Content-Type                                       | -                                                         |
 | `ROOM_NOT_FOUND`         | 404, 소켓 ack          | 존재하지 않거나 삭제된 방                                                            | 목록으로                                                  |
 | `ROOM_FORBIDDEN`         | 403, 소켓 ack          | 방 참여자가 아님                                                                     | 참여 안내                                                 |
+| `ROOM_OWNER_ONLY`        | 403                    | 방의 현재 소유자가 아님                                                              | 소유자 메뉴 확인                                          |
 | `USERNAME_TAKEN`         | 409                    | 사용 중인 사용자명                                                                   | 입력 수정                                                 |
 | `RATE_LIMITED`           | 429, 소켓 ack          | 제한 초과. HTTP는 `Retry-After`(초), 소켓은 `retryAfterMs`                           | 남은 시간 안내 후 대기, 소켓 전송은 큐에서 자동 재시도    |
 | `SESSION_SETUP_PENDING`  | 소켓 ack               | 연결 직후 방 가입이 끝나기 전. 연결은 유지된다.                                      | `session:ready` 이후 전송·동기화·재인증 다시 시도         |

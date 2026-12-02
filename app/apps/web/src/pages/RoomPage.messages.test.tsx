@@ -99,7 +99,11 @@ const room = {
   memberCount: 2,
   isMember: true,
   role: "member",
-  lastRead: null,
+  createdBy: null,
+  lastMessageAt: null,
+  unreadCount: 0,
+  lastReadMessageId: null,
+  lastReadSeq: null,
 };
 
 function row(seq: number, extra: Partial<ChatMessage> = {}): ChatMessage {
@@ -172,7 +176,7 @@ describe("RoomPage message flow (B1)", () => {
     hub.roomGet.mockResolvedValue({ ok: true, json: async () => room });
     hub.readPut.mockResolvedValue({
       ok: true,
-      json: async () => ({ lastReadMessageId: null }),
+      json: async () => ({ lastReadMessageId: null, lastReadSeq: null }),
     });
     hub.joinPost.mockResolvedValue({ ok: true, json: async () => ({}) });
     hub.leaveDelete.mockResolvedValue({ ok: true });

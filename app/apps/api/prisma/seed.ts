@@ -20,23 +20,24 @@ const [alice, bob] = await Promise.all([
   prisma.user.findUniqueOrThrow({ where: { username: "demo-alice" } }),
   prisma.user.findUniqueOrThrow({ where: { username: "demo-bob" } }),
 ]);
+const createdAt = new Date(Date.UTC(2026, 0, 1));
+const lastMessageAt = new Date(Date.UTC(2026, 0, 1, 0, 29));
 const room = await prisma.room.upsert({
   where: { id: "lhci-demo-room" },
   update: { name: "Lighthouse demo room" },
   create: {
     id: "lhci-demo-room",
     name: "Lighthouse demo room",
+    createdAt,
+    lastMessageAt,
     lastSeq: 30,
-    members: { create: [{ userId: alice.id }, { userId: bob.id }] },
+    memberCount: 2,
+    createdById: alice.id,
+    members: {
+      create: [{ userId: alice.id, role: "owner" }, { userId: bob.id }],
+    },
   },
 });
-for (const userId of [alice.id, bob.id]) {
-  await prisma.roomMember.upsert({
-    where: { roomId_userId: { roomId: room.id, userId } },
-    update: {},
-    create: { roomId: room.id, userId },
-  });
-}
 for (const index of Array.from({ length: 30 }, (_, offset) => offset)) {
   const message = {
     id: `lhci-demo-message-${String(index + 1).padStart(2, "0")}`,
