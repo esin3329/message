@@ -1,11 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "./lib/db.js";
 import { roomCreateLimiter } from "./lib/rateLimit.js";
 import app from "./app.js";
+import { saveMessage } from "./services/room.service.js";
 import {
   allowAllSends,
   cleanupTestData,
   connectReady,
+  collectLive,
+  requestHeads,
   createRoom,
   expectMessage,
   joinRoom,
@@ -27,17 +31,18 @@ type DetailBody = {
   memberCount: number;
   isMember: boolean;
   role: "owner" | "member" | null;
-  lastRead: { messageId: string; seq: number } | null;
-};
-type ListItem = {
-  id: string;
-  name: string;
-  memberCount: number;
-  isMember: boolean;
-  role: "owner" | "member" | null;
+  createdBy: { id: string; username: string } | null;
   lastMessageAt: string | null;
-  unreadCount: number | null;
-  lastMessage: { text: string; sender: string; createdAt: string } | null;
+  unreadCount: number;
+  lastReadMessageId: string | null;
+  lastReadSeq: number | null;
+};
+type ListItem = DetailBody & {
+  lastMessage: {
+    text: string;
+    sender: { id: string; username: string };
+    createdAt: string;
+  } | null;
 };
 type ListBody = { rooms: ListItem[]; nextCursor: string | null };
 
@@ -104,7 +109,10 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       memberCount: 1,
       isMember: true,
       role: "owner",
-      lastRead: null,
+      lastReadMessageId: null,
+      lastReadSeq: null,
+      unreadCount: 0,
+      createdBy: alice.user,
     });
     const stranger = await get(`/api/rooms/${roomId}`, outsider);
     expect(stranger.body).toMatchObject({
@@ -112,6 +120,9 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       memberCount: 1,
       isMember: false,
       role: null,
+      unreadCount: 0,
+      lastReadMessageId: null,
+      lastReadSeq: null,
     });
     expect((await get("/api/rooms/missing-room", alice)).status).toBe(404);
     expect((await get("/api/rooms/missing-room", alice)).body).toMatchObject({
@@ -164,7 +175,12 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       alice,
     );
     const secondPage = second.body as ListBody;
-    expect(secondPage.rooms[0]!.id).toBe(silent);
+    expect(secondPage.rooms.map(({ id }) => id)).toContain(silent);
+    expect(
+      secondPage.rooms.some(({ id }) =>
+        firstPage.rooms.some((room) => room.id === id),
+      ),
+    ).toBe(false);
 
     // The newest-first sort is still available for "new" rooms.
     const newest = await get("/api/rooms?sort=new&limit=2", alice);
@@ -178,7 +194,7 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       searchBait,
     ]);
 
-    const mine = await get("/api/rooms?mine=true&sort=active", alice);
+    const mine = await get("/api/rooms?scope=mine&sort=active", alice);
     const minePage = mine.body as ListBody;
     expect(minePage.rooms.slice(0, 3).map((room) => room.id)).toEqual([
       searchBait,
@@ -190,28 +206,97 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       expect(room.unreadCount).toBe(0);
       expect(room.lastMessage).toBeNull();
     }
-    expect((await get("/api/rooms?cursor=not-a-cursor", alice)).status).toBe(
-      400,
+    const discover = await get("/api/rooms?scope=discover", alice);
+    expect((discover.body as ListBody).rooms.map(({ id }) => id)).toContain(
+      foreign,
     );
-    void foreign;
+    expect(
+      (discover.body as ListBody).rooms.every(({ isMember }) => !isMember),
+    ).toBe(true);
+    for (const cursor of ["not-a-cursor", "", "a".repeat(513)]) {
+      expect(await get(`/api/rooms?cursor=${cursor}`, alice)).toMatchObject({
+        status: 400,
+        body: { error: { code: "INVALID_CURSOR" } },
+      });
+    }
+    expect(
+      (await get(`/api/rooms?sort=new&cursor=${firstPage.nextCursor}`, alice))
+        .status,
+    ).toBe(400);
+    for (const query of [
+      "scope=unknown",
+      "sort=unknown",
+      "limit=0",
+      "limit=101",
+      "q=%20",
+      `q=${"a".repeat(81)}`,
+    ])
+      expect((await get(`/api/rooms?${query}`, alice)).status).toBe(400);
+  });
+
+  it("keeps both keysets exact across equal timestamps and searches literal LIKE characters (C2)", async () => {
+    const names = [
+      "Keyset RoOm%_",
+      "Keyset RoOm%_",
+      "Keyset RoOm%_",
+      "Keyset RoOm%X",
+      "Keyset RoOmX_",
+    ];
+    const ids: string[] = [];
+    for (const name of names) {
+      const created = await request("POST", "/api/rooms", alice, { name });
+      expect(created.status).toBe(201);
+      ids.push((created.body as { id: string }).id);
+    }
+    const timestamp = new Date("2026-01-03T09:00:00.000Z");
+    await prisma.room.updateMany({
+      where: { id: { in: ids } },
+      data: { createdAt: timestamp, lastMessageAt: timestamp },
+    });
+    const search = encodeURIComponent("  rOoM%_  ");
+    for (const sort of ["active", "new"]) {
+      const path = `/api/rooms?scope=mine&sort=${sort}&limit=1&q=${search}`;
+      const pages: string[] = [];
+      let cursor: string | null = null;
+      for (let index = 0; index < 3; index += 1) {
+        const response = await get(
+          cursor ? `${path}&cursor=${cursor}` : path,
+          alice,
+        );
+        expect(response.status).toBe(200);
+        const page = response.body as ListBody;
+        expect(page.rooms).toHaveLength(1);
+        pages.push(page.rooms[0]!.id);
+        cursor = page.nextCursor;
+        expect(Boolean(cursor)).toBe(index < 2);
+      }
+      expect(pages).toEqual(ids.slice(0, 3).sort().reverse());
+    }
   });
 
   it("advances the room activity when a message is stored (C2)", async () => {
     const roomId = await createRoom(alice);
     // A room created after it starts on top; the message must move this room back above it.
     const newer = await createRoom(alice);
-    const before = (await get(`/api/rooms?mine=true&sort=active`, alice))
+    await prisma.room.update({
+      where: { id: roomId },
+      data: { lastMessageAt: new Date("2026-01-01T00:00:00.000Z") },
+    });
+    const before = (await get(`/api/rooms?scope=mine&sort=active`, alice))
       .body as ListBody;
-    expect(before.rooms[0]!.id).toBe(newer);
+    expect(before.rooms.findIndex(({ id }) => id === newer)).toBeLessThan(
+      before.rooms.findIndex(({ id }) => id === roomId),
+    );
     expectMessage(
       await sendMessage(aliceSocket, { roomId, text: "activity!" }),
     );
-    const after = (await get(`/api/rooms?mine=true&sort=active`, alice))
+    const after = (await get(`/api/rooms?scope=mine&sort=active`, alice))
       .body as ListBody;
-    expect(after.rooms[0]!.id).toBe(roomId);
-    expect(after.rooms[0]!.lastMessage).toMatchObject({
+    const index = after.rooms.findIndex(({ id }) => id === roomId);
+    expect(index).toBeLessThan(after.rooms.findIndex(({ id }) => id === newer));
+    expect(after.rooms[index]!.lastMessage).toMatchObject({
       text: "activity!",
-      sender: alice.user.username,
+      sender: alice.user,
     });
   });
 
@@ -223,7 +308,11 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       bob,
     );
     expect(firstJoin.status).toBe(201);
-    expect(firstJoin.body).toMatchObject({ roomId, joined: true, memberCount: 2 });
+    expect(firstJoin.body).toMatchObject({
+      roomId,
+      joined: true,
+      memberCount: 2,
+    });
     const again = await request("POST", `/api/rooms/${roomId}/members/me`, bob);
     expect(again.status).toBe(201);
     expect(again.body).toMatchObject({ joined: false, memberCount: 2 });
@@ -239,91 +328,146 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
     await joinRoom(carol, roomId);
 
     // A member leaves: the count drops and the history closes for them.
-    const left = await request("DELETE", `/api/rooms/${roomId}/members/me`, carol);
+    const left = await request(
+      "DELETE",
+      `/api/rooms/${roomId}/members/me`,
+      carol,
+    );
     expect(left.status).toBe(204);
     expect((await get(`/api/rooms/${roomId}`, carol)).body).toMatchObject({
       memberCount: 2,
       isMember: false,
     });
-    expect((await get(`/api/rooms/${roomId}/messages`, carol)).status).toBe(403);
-
-    // The owner leaves with another member present: ownership passes to the oldest member.
-    const ownerLeft = await request(
-      "DELETE",
-      `/api/rooms/${roomId}/members/me`,
-      alice,
-    );
-    expect(ownerLeft.status).toBe(204);
-    expect((await get(`/api/rooms/${roomId}`, bob)).body).toMatchObject({
-      role: "owner",
-      memberCount: 1,
-    });
-    expect((await get(`/api/rooms/${roomId}`, alice)).body).toMatchObject({
-      isMember: false,
-      role: null,
-    });
-
-    // The new owner renames; a stranger may not.
-    const renamed = await request("PATCH", `/api/rooms/${roomId}`, bob, {
-      name: "바뀐 이름",
-    });
-    expect(renamed.status).toBe(200);
-    expect(renamed.body).toMatchObject({ id: roomId, name: "바뀐 이름" });
-    expect(
-      (await request("PATCH", `/api/rooms/${roomId}`, outsider, {
-        name: "해킹",
-      })).status,
-    ).toBe(403);
-
-    // The last member leaving leaves the room ownerless: nobody may rename or delete it.
-    const lastLeft = await request(
-      "DELETE",
-      `/api/rooms/${roomId}/members/me`,
-      bob,
-    );
-    expect(lastLeft.status).toBe(204);
-    expect(
-      (await request("PATCH", `/api/rooms/${roomId}`, bob, {
-        name: "아무도 못 바꿈",
-      })).status,
-    ).toBe(403);
-    expect((await request("DELETE", `/api/rooms/${roomId}`, bob)).status).toBe(
+    expect((await get(`/api/rooms/${roomId}/messages`, carol)).status).toBe(
       403,
     );
 
-    // Leaving a room one is not in stays a 403 with the room still visible.
-    const strangerLeave = await request(
-      "DELETE",
-      `/api/rooms/${roomId}/members/me`,
-      outsider,
-    );
-    expect(strangerLeave.status).toBe(403);
+    await joinRoom(carol, roomId);
+    // Equal join times are resolved by user id.
+    await prisma.roomMember.updateMany({
+      where: { roomId, userId: { in: [bob.user.id, carol.user.id] } },
+      data: { joinedAt: new Date("2026-01-01T00:00:00Z") },
+    });
+    const [successor, other] =
+      bob.user.id < carol.user.id ? [bob, carol] : [carol, bob];
+    expect(
+      (await request("DELETE", `/api/rooms/${roomId}/members/me`, alice))
+        .status,
+    ).toBe(204);
+    expect((await get(`/api/rooms/${roomId}`, successor)).body).toMatchObject({
+      role: "owner",
+      memberCount: 2,
+      createdBy: alice.user,
+    });
+    expect((await get(`/api/rooms/${roomId}`, other)).body).toMatchObject({
+      role: "member",
+    });
+    const renamed = await request("PATCH", `/api/rooms/${roomId}`, successor, {
+      name: " 바뀐 이름 ",
+    });
+    expect(renamed).toMatchObject({
+      status: 200,
+      body: {
+        id: roomId,
+        name: "바뀐 이름",
+        role: "owner",
+        createdBy: alice.user,
+      },
+    });
+    expect(
+      await request("PATCH", `/api/rooms/${roomId}`, alice, { name: "거부" }),
+    ).toMatchObject({
+      status: 403,
+      body: { error: { code: "ROOM_OWNER_ONLY" } },
+    });
+    expect(
+      (await request("DELETE", `/api/rooms/${roomId}/members/me`, other))
+        .status,
+    ).toBe(204);
+    expect(
+      (await request("DELETE", `/api/rooms/${roomId}/members/me`, successor))
+        .status,
+    ).toBe(204);
+    expect(
+      (await request("DELETE", `/api/rooms/${roomId}/members/me`, outsider))
+        .status,
+    ).toBe(204);
+    const discover = (await get("/api/rooms?scope=discover", outsider))
+      .body as ListBody;
+    expect(discover.rooms.find(({ id }) => id === roomId)).toMatchObject({
+      memberCount: 0,
+      role: null,
+    });
+    await joinRoom(outsider, roomId);
+    expect((await get(`/api/rooms/${roomId}`, outsider)).body).toMatchObject({
+      role: "owner",
+      memberCount: 1,
+      createdBy: alice.user,
+    });
   });
 
   it("soft-deletes a room on the owner's request and forgets it everywhere (C3)", async () => {
     const roomId = await createRoom(alice);
     await joinRoom(bob, roomId);
-    expectMessage(await sendMessage(aliceSocket, { roomId, text: "gone soon" }));
+    const message = {
+      roomId,
+      text: "gone soon",
+      clientId: randomUUID(),
+    };
+    expectMessage(await sendMessage(aliceSocket, message));
 
-    expect(
-      (await request("DELETE", `/api/rooms/${roomId}`, bob)).status,
-    ).toBe(403);
+    expect(await request("DELETE", `/api/rooms/${roomId}`, bob)).toMatchObject({
+      status: 403,
+      body: { error: { code: "ROOM_OWNER_ONLY" } },
+    });
     const deleted = await request("DELETE", `/api/rooms/${roomId}`, alice);
     expect(deleted.status).toBe(204);
 
     expect((await get(`/api/rooms/${roomId}`, alice)).status).toBe(404);
-    // The memberships went with the room, so reads answer "no such room".
     expect((await get(`/api/rooms/${roomId}/messages`, bob)).status).toBe(404);
-    const listed = (await get("/api/rooms?sort=active", alice)).body as ListBody;
+    const listed = (await get("/api/rooms?sort=active", alice))
+      .body as ListBody;
     expect(listed.rooms.map((room) => room.id)).not.toContain(roomId);
-    const mineListed = (await get("/api/rooms?mine=true", bob)).body as ListBody;
+    const mineListed = (await get("/api/rooms?scope=mine", bob))
+      .body as ListBody;
     expect(mineListed.rooms.map((room) => room.id)).not.toContain(roomId);
     // Joining a deleted room is a 404, not a resurrection.
     expect(
       (await request("POST", `/api/rooms/${roomId}/members/me`, outsider))
         .status,
     ).toBe(404);
-    // The rows survive for history; only the reads filter them out.
+    for (const [method, suffix, body] of [
+      ["GET", "/messages?afterSeq=0", undefined],
+      ["DELETE", "/members/me", undefined],
+      ["PUT", "/read", { messageId: "missing" }],
+      ["PATCH", "", { name: "deleted" }],
+      ["DELETE", "", undefined],
+    ] as const) {
+      expect(
+        await request(method, `/api/rooms/${roomId}${suffix}`, bob, body),
+      ).toMatchObject({
+        status: 404,
+        body: { error: { code: "ROOM_NOT_FOUND" } },
+      });
+    }
+    expect(await requestHeads(aliceSocket)).toMatchObject({
+      rooms: expect.not.arrayContaining([expect.objectContaining({ roomId })]),
+    });
+    expect(await sendMessage(aliceSocket, message)).toHaveProperty("error");
+    for (const clientId of [message.clientId, randomUUID()])
+      await expect(
+        saveMessage(
+          { ...message, clientId, senderId: alice.user.id },
+          async () => {},
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "ROOM_NOT_FOUND" });
+    const activeRoomId = await createRoom(alice);
+    expect(
+      await sendMessage(aliceSocket, { ...message, roomId: activeRoomId }),
+    ).toMatchObject({
+      error: { code: "CLIENT_ID_CONFLICT" },
+    });
+    expect(await prisma.roomMember.count({ where: { roomId } })).toBe(2);
     expect(await prisma.message.count({ where: { roomId } })).toBe(1);
   });
 
@@ -336,7 +480,8 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
         expectMessage(await sendMessage(aliceSocket, { roomId, text })).id,
       );
     }
-    const unreadBefore = (await get("/api/rooms?mine=true", bob)).body as ListBody;
+    const unreadBefore = (await get("/api/rooms?scope=mine", bob))
+      .body as ListBody;
     const row = unreadBefore.rooms.find((room) => room.id === roomId);
     expect(row?.unreadCount).toBe(5);
     expect(row?.lastMessage).toMatchObject({ text: "r5" });
@@ -345,20 +490,29 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
       messageId: stored[2],
     });
     expect(mark.status).toBe(200);
-    expect(mark.body).toMatchObject({ lastReadMessageId: stored[2] });
+    expect(mark.body).toMatchObject({
+      lastReadMessageId: stored[2],
+      lastReadSeq: 3,
+    });
 
     const stale = await request("PUT", `/api/rooms/${roomId}/read`, bob, {
       messageId: stored[0],
     });
     expect(stale.status).toBe(200);
-    expect(stale.body).toMatchObject({ lastReadMessageId: stored[2] });
+    expect(stale.body).toMatchObject({
+      lastReadMessageId: stored[2],
+      lastReadSeq: 3,
+    });
 
-    const unreadAfter = (await get("/api/rooms?mine=true", bob)).body as ListBody;
+    const unreadAfter = (await get("/api/rooms?scope=mine", bob))
+      .body as ListBody;
     expect(
       unreadAfter.rooms.find((room) => room.id === roomId)?.unreadCount,
     ).toBe(2);
     expect((await get(`/api/rooms/${roomId}`, bob)).body).toMatchObject({
-      lastRead: { messageId: stored[2], seq: 3 },
+      lastReadMessageId: stored[2],
+      lastReadSeq: 3,
+      unreadCount: 2,
     });
 
     // A message from another room is not a read position here.
@@ -378,6 +532,52 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
         })
       ).status,
     ).toBe(403);
+  });
+
+  it("caps unread counts, excludes own messages and keeps previews private (C4)", async () => {
+    const roomId = await createRoom(alice);
+    await joinRoom(bob, roomId);
+    const text = "한".repeat(79) + "😀" + "뒤";
+    const messages = Array.from({ length: 102 }, (_, index) => ({
+      id: `${roomId}-${index}`,
+      roomId,
+      seq: index + 1,
+      senderId: index < 100 ? alice.user.id : bob.user.id,
+      text: index === 101 ? text : "history",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    }));
+    await prisma.message.createMany({ data: messages });
+    await prisma.room.update({
+      where: { id: roomId },
+      data: { lastSeq: messages.length },
+    });
+    expect((await get(`/api/rooms/${roomId}`, bob)).body).toMatchObject({
+      unreadCount: 99,
+    });
+    const listed = (await get("/api/rooms?scope=all", bob)).body as ListBody;
+    expect(listed.rooms.find(({ id }) => id === roomId)).toMatchObject({
+      unreadCount: 99,
+      lastMessage: {
+        text: "한".repeat(79) + "😀",
+        sender: bob.user,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    });
+    const discover = (await get("/api/rooms?scope=discover", outsider))
+      .body as ListBody;
+    expect(discover.rooms.find(({ id }) => id === roomId)).toMatchObject({
+      lastMessage: null,
+      unreadCount: 0,
+      lastReadMessageId: null,
+      lastReadSeq: null,
+    });
+    const read = await request("PUT", `/api/rooms/${roomId}/read`, bob, {
+      messageId: messages[98]!.id,
+    });
+    expect(read).toMatchObject({ status: 200, body: { lastReadSeq: 99 } });
+    expect((await get(`/api/rooms/${roomId}`, bob)).body).toMatchObject({
+      unreadCount: 1,
+    });
   });
 
   it("tells the room about joins, renames, leaves, and deletion over the socket (C3)", async () => {
@@ -430,10 +630,29 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
         );
         events.length = 0;
 
+        const bobMessages = collectLive(bobSocket);
+        await request("DELETE", `/api/rooms/${roomId}/members/me`, bob);
+        expectMessage(
+          await sendMessage(aliceSocket, { roomId, text: "after leave" }),
+        );
+        await requestHeads(bobSocket);
+        expect(bobMessages).toEqual([]);
+
+        await joinRoom(bob, roomId);
         await request("DELETE", `/api/rooms/${roomId}`, alice);
         await vi.waitFor(() =>
           expect(events.map((event) => event.kind)).toContain("room:deleted"),
         );
+        expect(
+          await realtime.io.in(`conversation:${roomId}`).allSockets(),
+        ).toEqual(new Set());
+        const sent = await sendMessage(aliceSocket, {
+          roomId,
+          text: "after delete",
+        });
+        expect(sent).toHaveProperty("error");
+        await requestHeads(bobSocket);
+        expect(bobMessages).toEqual([]);
       } finally {
         aliceNotice.disconnect();
       }

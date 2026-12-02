@@ -18,6 +18,8 @@ import {
   renameRoom,
 } from "../services/room.service.js";
 
+import type { MemberChanged, RoomDeleted, RoomUpdated } from "../ws/events.js";
+
 const roomNameSchema = z.object({ name: z.string().trim().min(1).max(80) });
 const readMarkSchema = z.object({
   messageId: z.string().trim().min(1).max(64),
@@ -51,13 +53,13 @@ const messageQuerySchema = z
           query.limit !== undefined)
       ),
   );
-// C2: keyset pagination, sort order, name search, and the caller's own rooms.
+// C2: validate the cursor in the service so malformed values share INVALID_CURSOR.
 const listQuerySchema = z.object({
-  cursor: z.string().min(1).max(200).optional(),
+  cursor: z.string().optional(),
   limit: limitParam.optional(),
   sort: z.enum(["active", "new"]).optional(),
   q: z.string().trim().min(1).max(80).optional(),
-  mine: z.enum(["true", "false"]).optional(),
+  scope: z.enum(["mine", "discover", "all"]).optional(),
 });
 const defaultSliceLimit = 100;
 const defaultListLimit = 30;
@@ -106,14 +108,14 @@ const roomCreateLimit = limitRequests<{ Variables: AuthVariables }>(
 const rooms = new Hono<{ Variables: AuthVariables }>()
   .use("*", requireAuth)
   .get("/", roomListQuery, async (c) => {
-    const { cursor, limit, sort, q, mine } = c.req.valid("query");
+    const { cursor, limit, sort, q, scope } = c.req.valid("query");
     return c.json(
       await listRooms(c.get("userId"), {
         cursor,
         limit: limit ?? defaultListLimit,
         sort: sort ?? "active",
         ...(q ? { q } : {}),
-        mine: mine === "true",
+        scope: scope ?? "all",
       }),
     );
   })
@@ -141,19 +143,23 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
         roomId: membership.roomId,
         userId: membership.userId,
         memberCount: membership.memberCount,
-      });
+      } satisfies MemberChanged);
     return c.json(membership, 201);
   })
   // C3: self-leave. The caller's sockets drop the conversation room and the room is told.
   .delete("/:id/members/me", roomParams, async (c) => {
-    const left = await leaveRoom(c.get("userId"), c.req.valid("param").id);
-    const io = getRealtimeServer();
-    io?.to(`conversation:${left.roomId}`).emit("member:left", {
-      roomId: left.roomId,
-      userId: left.userId,
-      memberCount: left.memberCount,
-    });
-    io?.in(`user:${left.userId}`).socketsLeave(`conversation:${left.roomId}`);
+    const userId = c.get("userId");
+    const roomId = c.req.valid("param").id;
+    const memberCount = await leaveRoom(userId, roomId);
+    if (memberCount !== null) {
+      const io = getRealtimeServer();
+      io?.to(`conversation:${roomId}`).emit("member:left", {
+        roomId,
+        userId,
+        memberCount,
+      } satisfies MemberChanged);
+      io?.in(`user:${userId}`).socketsLeave(`conversation:${roomId}`);
+    }
     return c.body(null, 204);
   })
   // C3: owner-only rename.
@@ -165,7 +171,10 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
     );
     getRealtimeServer()
       ?.to(`conversation:${room.id}`)
-      .emit("room:updated", { roomId: room.id, name: room.name });
+      .emit("room:updated", {
+        roomId: room.id,
+        name: room.name,
+      } satisfies RoomUpdated);
     return c.json(room);
   })
   // C3: owner-only soft delete. Everyone's sockets drop the room after the notice.
@@ -173,7 +182,9 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
     const roomId = c.req.valid("param").id;
     await deleteRoom(c.get("userId"), roomId);
     const io = getRealtimeServer();
-    io?.to(`conversation:${roomId}`).emit("room:deleted", { roomId });
+    io?.to(`conversation:${roomId}`).emit("room:deleted", {
+      roomId,
+    } satisfies RoomDeleted);
     io?.in(`conversation:${roomId}`).socketsLeave(`conversation:${roomId}`);
     return c.body(null, 204);
   })
@@ -182,7 +193,11 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
     const userId = c.get("userId");
     const roomId = c.req.valid("param").id;
     try {
-      const mark = await markRoomRead(userId, roomId, c.req.valid("json").messageId);
+      const mark = await markRoomRead(
+        userId,
+        roomId,
+        c.req.valid("json").messageId,
+      );
       return c.json(mark);
     } catch (error) {
       if (error instanceof ApiError)
