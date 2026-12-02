@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db.js";
 import { env } from "./env.js";
+import { getRealtimeServer } from "./realtime.js";
 
 const key = new TextEncoder().encode(env.JWT_SECRET);
 export const issuer = env.JWT_ISSUER;
@@ -52,6 +53,12 @@ export function markFamilyRevoked(familyId: string): symbol {
       committedAt: 0,
     });
   }
+  // E1: every socket of the family stops receiving broadcasts from this synchronous moment,
+  // the instant the revocation is decided and BEFORE the recording write. The in-memory adapter
+  // joins rooms synchronously, so a later emit in the same tick cannot slip past it.
+  getRealtimeServer()
+    ?.in(`session:${familyId}`)
+    .socketsJoin("revoked");
   pendingMarks.set(owner, familyId);
   const now = Date.now();
   if (now - lastRegistrySweep < 60_000) return owner;
@@ -88,7 +95,13 @@ export function unmarkFamilyRevoked(familyId: string, owner: symbol): void {
   const mark = revokedFamilies.get(familyId);
   if (!mark) return;
   mark.pending -= 1;
-  if (!mark.committed && mark.pending <= 0) revokedFamilies.delete(familyId);
+  if (!mark.committed && mark.pending <= 0) {
+    // No revocation of this family survived after all: let its sockets receive again (E1).
+    revokedFamilies.delete(familyId);
+    getRealtimeServer()
+      ?.in(`session:${familyId}`)
+      .socketsLeave("revoked");
+  }
 }
 
 export function isFamilyRevoked(familyId: string): boolean {
@@ -97,7 +110,8 @@ export function isFamilyRevoked(familyId: string): boolean {
 
 export type AccessClaims = { userId: string; sessionId: string };
 // `expiresAt` is the exact expiry of the signed token (whole seconds), so clients schedule
-// their refresh from it instead of guessing a fixed delay (A2).
+// their refresh from it instead of guessing a fixed delay (A2). The socket layer reads the
+// same value instead of re-parsing the JWT payload itself (B3).
 export type IssuedAccessToken = { accessToken: string; expiresAt: string };
 export async function issueAccessToken(
   userId: string,
@@ -116,7 +130,13 @@ export async function issueAccessToken(
   return { accessToken, expiresAt: new Date(expiresAt * 1000).toISOString() };
 }
 
-export async function verifyAccessToken(token: string): Promise<AccessClaims> {
+export type VerifiedAccessToken = AccessClaims & {
+  // Milliseconds since epoch, straight from the verified `exp` claim (B3).
+  expiresAt: number;
+};
+export async function verifyAccessToken(
+  token: string,
+): Promise<VerifiedAccessToken> {
   const { payload, protectedHeader } = await jwtVerify(token, key, {
     algorithms: ["HS256"],
     issuer,
@@ -129,7 +149,11 @@ export async function verifyAccessToken(token: string): Promise<AccessClaims> {
     typeof payload.exp !== "number"
   )
     throw new Error("Invalid access token claims");
-  return { userId: payload.sub, sessionId: payload.sid };
+  return {
+    userId: payload.sub,
+    sessionId: payload.sid,
+    expiresAt: payload.exp * 1000,
+  };
 }
 
 const hashToken = (token: string): string =>

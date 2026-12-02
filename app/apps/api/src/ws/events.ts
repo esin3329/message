@@ -15,6 +15,21 @@ export type ChatMessage = {
 
 export type RoomHead = { roomId: string; lastSeq: number };
 export type SyncHeads = { rooms: RoomHead[] };
+// B2/E1: sent once per connection in the same synchronous step that leaves the `pending` room,
+// i.e. after every conversation room was joined and the final session check passed. `lastSeq` is
+// the room head the client syncs against.
+export type SessionReady = { rooms: RoomHead[] };
+// B3: answered after the new token was verified against the stored session; `expiresAt` is the
+// ISO expiry of the new access token. Any failure is an error ack followed by a disconnect.
+export type AuthRefreshResult = { expiresAt: string };
+// C3: room lifecycle notifications sent to `conversation:<roomId>`.
+export type RoomUpdated = { roomId: string; name: string };
+export type RoomDeleted = { roomId: string };
+export type MemberChanged = {
+  roomId: string;
+  userId: string;
+  memberCount: number;
+};
 
 export type Ack<T> =
   T | { error: { code: string; message: string; retryAfterMs?: number } };
@@ -24,9 +39,22 @@ export type ClientToServerEvents = {
     ack: (result: Ack<ChatMessage>) => void,
   ) => void;
   "sync:heads": (ack: (result: Ack<SyncHeads>) => void) => void;
+  // B3: re-authenticate a live connection with a fresh access token instead of reconnecting.
+  "auth:refresh": (
+    payload: { token: string },
+    ack: (result: Ack<AuthRefreshResult>) => void,
+  ) => void;
 };
 export type ServerToClientEvents = {
   "message:new": (message: ChatMessage) => void;
+  // B2/E1: sent when setup finished, in the same synchronous step that left the `pending`
+  // room. The client starts syncing against these heads only after it arrives.
+  "session:ready": (ready: SessionReady) => void;
+  // C3: room lifecycle notifications.
+  "room:updated": (update: RoomUpdated) => void;
+  "room:deleted": (update: RoomDeleted) => void;
+  "member:joined": (change: MemberChanged) => void;
+  "member:left": (change: MemberChanged) => void;
 };
 export type InterServerEvents = Record<string, never>;
 export type SocketData = {
@@ -34,6 +62,8 @@ export type SocketData = {
   sessionId: string;
   familyId: string;
   expiresAt: number;
+  // Expiry bucket the socket currently sits in (E1): `exp:<ceil(expiresAt / 10s)>`.
+  expBucket?: number;
   // True only after the async post-connection session re-validation passed and rooms were joined.
   // Until then the socket receives no broadcasts and send attempts are queued or rejected.
   validated: boolean;

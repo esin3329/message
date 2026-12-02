@@ -9,12 +9,21 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `POST /api/auth/refresh`                                                   | refresh cookie                      | rotates the refresh session; `200 { accessToken, expiresAt }` + `Set-Cookie`; reuse inside the 120 s grace window is answered, see below |
 | `POST /api/auth/logout`                                                    | refresh cookie                      | revokes session and closes its sockets; `204`                                                                                           |
 | `GET /api/auth/me`                                                         | Bearer access JWT                   | `200 { user }`                                                                                                                          |
-| `GET /api/rooms`                                                           | Bearer                              | public room metadata including current-user membership                                                                                  |
-| `POST /api/rooms`                                                          | `{ name }`; Bearer                  | `201 room`; creator joins atomically                                                                                                    |
-| `POST /api/rooms/:id/members/me`                                           | Bearer                              | idempotent self-join, `201 { roomId, userId }`                                                                                          |
+| `GET /api/rooms?cursor&limit&sort=active\|new&q=&mine=`                  | Bearer                              | keyset page `{ rooms: RoomListItem[], nextCursor }` (C2), see below                                                                      |
+| `POST /api/rooms`                                                          | `{ name }`; Bearer                  | `201 room`; creator joins atomically as owner (C3)                                                                                      |
+| `GET /api/rooms/:id`                                                       | Bearer                              | `200 RoomDetail` (C1) or `404 ROOM_NOT_FOUND`                                                                                           |
+| `PATCH /api/rooms/:id`                                                     | `{ name }`; Bearer                  | owner only; `200 { id, name }`, non-owner `403 ROOM_FORBIDDEN` (C3)                                                                     |
+| `DELETE /api/rooms/:id`                                                     | Bearer                              | owner only; soft delete `204`, non-owner `403` (C3)                                                                                     |
+| `POST /api/rooms/:id/members/me`                                           | Bearer                              | idempotent self-join, `201 { roomId, userId, joined, memberCount }`                                                                      |
+| `DELETE /api/rooms/:id/members/me`                                          | Bearer                              | self-leave `204`; the owner passing ownership to the oldest member (C3)                                                                  |
+| `PUT /api/rooms/:id/read`                                                  | `{ messageId }`; Bearer             | `200 { lastReadMessageId }`; monotonic — a stale messageId keeps the position (C4)                                                       |
 | `GET /api/rooms/:id/messages?cursor=<id>`                                  | Bearer                              | joined users only; 30 newest-first messages and `nextCursor` (messages carry `seq`)                                                     |
 | `POST /api/csp-report`                                                     | `application/csp-report` 또는 `application/reports+json`, 16KB 이하 | `204`; 인증 없음; 위반 지시어·차단 URI·문서 URI만 로그. 주소별 분당 60건                             |
 | `GET /api/rooms/:id/messages?afterSeq=<n>\|beforeSeq=<n>\|limit=<n>`      | Bearer                              | joined users only; sequence window `{ messages (seq ascending), hasMore }`, see below                                                   |
+
+`GET /api/rooms`의 쿼리: `limit` 1–100(기본 30), `sort=active`(기본, `lastMessageAt` 내림차순) 또는 `new`(생성일 내림차순), `q`(방 이름 부분 일치), `mine=true`(가입한 방만). 정렬·페이지는 `(정렬 컬럼, id)` 키셋 커서로 진행하며 `nextCursor`는 다음 페이지 시작점이다.
+
+`RoomListItem`: `{ id, name, createdAt, memberCount, isMember, role ("owner"|"member"|null), lastMessageAt, unreadCount, lastMessage }`. `unreadCount`(상한 99)와 `lastMessage { text 앞 80자, sender, createdAt }`는 `mine=true`일 때만 채운다. `GET /api/rooms/:id`의 `RoomDetail`는 `{ id, name, createdAt, memberCount, isMember, role, lastRead { messageId, seq } | null }`다. 삭제된 방(`deletedAt`)은 모든 방 조회에서 `404 ROOM_NOT_FOUND`로 사라진다.
 
 ## 인증 토큰
 
@@ -29,7 +38,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | 코드                    | HTTP / 위치                  | 의미                                                              | 클라이언트 동작                                                     |
 | ----------------------- | ---------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------- |
 | `INVALID_INPUT`         | 400, 소켓 ack                | 입력 형식 오류                                                    | 입력 수정                                                           |
-| `INVALID_CURSOR`        | 400                          | 메시지 커서가 방에 속하지 않음                                    | 처음부터 다시 조회                                                  |
+| `INVALID_CURSOR`        | 400                          | 메시지·방 목록 커서가 올바르지 않음                              | 처음부터 다시 조회                                                  |
 | `UNAUTHENTICATED`       | 401                          | 액세스 토큰 없음·만료·세션 폐기                                   | refresh 후 원 요청 1회 재시도                                       |
 | `INVALID_CREDENTIALS`   | 401                          | 로그인 실패                                                       | 입력 수정                                                           |
 | `INVALID_SESSION`       | 401(refresh), 소켓 ack       | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료          | **인증 거부**: 세션 종료, `/login?reason=expired`                   |
@@ -58,6 +67,7 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 | `POST /api/auth/login`                 | `username:IP`별 분당 5건 + 계정별 15분 20회 실패 뒤 지연(1초부터 2배, 최대 15분; 지연 중에는 올바른 비밀번호도 429) |
 | argon2 연산                            | 동시 2건(FIFO 대기)                                                                                           |
 | 메시지 조회 페이지                     | 기본 30건(`cursor`), 시퀀스 윈도우는 `limit` 1–100(기본 100)                                                  |
+| 방 목록 페이지                          | `limit` 1–100(기본 30), 키셋 커서, `q` 최대 80자                                                              |
 | 멱등 키(`MessageSendKey`) 보존         | 7일(시작 시와 1시간마다 정리)                                                                                 |
 
 모든 `429`에 `Retry-After`(초)가 붙고 CORS가 이를 노출한다. 서버가 리버스 프록시 뒤에 있으면 "주소"는 프록시 주소다(신뢰 프록시 헤더 해석은 아직 없다). 제한 저장소는 프로세스 메모리다.
@@ -75,11 +85,19 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 
 핸드셰이크는 `auth: { token }`(액세스 JWT). 서버가 정하는 방은 `user:<id>`, `session:<familyId>`, `conversation:<roomId>`다. CORS·소켓 허용 출처는 `CORS_ORIGINS`.
 
+**제외 방(E1).** 서버는 수신자별 확인 대신 소켓이 늘 속한 세 그룹으로 브로드캐스트 경계를 유지한다: `pending`(setup이 끝나기 전), `revoked`(폐기가 결정된 계열), `exp:<버킷>`(만료 버킷, 버킷은 `floor(expiresAt / 10초)`). 브로드캐스트는 커밋 뒤 하나의 동기 구간에서 `io.to(conversation:<roomId>).except([pending, revoked, ...시작된 만료 버킷]).emit`으로 나가므로, emit 전에 결정된 폐기·만료는 반드시 반영된다. 만료 버킷은 시작 시각 기준으로 제외되므로 실제 만료보다 최대 10초 일찍 차단된다(안전한 방향).
+
 | 이벤트                | 방향            | 페이로드 / ack                                                                                                                                                  |
 | --------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `message:send`        | 클라이언트→서버 | `{ roomId, text, clientId? }` → ack `ChatMessage` 또는 `{ error: { code, message, retryAfterMs? } }`. 저장한 뒤 `message:new`를 방에 보낸다.                     |
 | `message:new`         | 서버→클라이언트 | `ChatMessage`                                                                                                                                                   |
 | `sync:heads`          | 클라이언트→서버 | 인자 없음 → ack `{ rooms: [{ roomId, lastSeq }] }`(사용자가 속한 방 전부, 쿼리 1회) 또는 `{ error: { code: "SESSION_SETUP_PENDING" \| "INTERNAL_ERROR", message } }` |
+| `session:ready`       | 서버→클라이언트 | `{ rooms: [{ roomId, lastSeq }] }`. setup 완료와 같은 동기 구간에 한 번만 온다. 클라이언트는 이걸 받아야 재연결 증분 동기화를 시작한다 (B2).                   |
+| `auth:refresh`        | 클라이언트→서버 | `{ token }` → ack `{ expiresAt }` 또는 `{ error: { code: "INVALID_SESSION", message } }` + 연결 해제. 같은 사용자·같은 계열의 살아 있는 세션만 받는다 (B3).      |
+| `room:updated`        | 서버→클라이언트 | `{ roomId, name }`. 방 이름 변경(C3).                                                                                                                            |
+| `room:deleted`        | 서버→클라이언트 | `{ roomId }`. 방 삭제(C3). 이 소켓들은 이어서 `conversation:<roomId>` 방에서 나간다.                                                                             |
+| `member:joined`       | 서버→클라이언트 | `{ roomId, userId, memberCount }`. 첫 가입에만(C3).                                                                                                              |
+| `member:left`         | 서버→클라이언트 | `{ roomId, userId, memberCount }`. 나가기(C3).                                                                                                                   |
 
 `ChatMessage`: `{ id, roomId, senderId, text, seq, createdAt, sender: { id, username }, clientId? }`. `clientId`는 `message:send` ack와 `message:new`에만 실린다.
 
@@ -87,7 +105,17 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 
 **수신 누락 복구.** 클라이언트는 방마다 마지막 `seq`를 기억한다. `message:new`의 `seq`가 기대값보다 크면 `GET …/messages?afterSeq=<마지막 seq>`로 빈 구간을 채운다. 뒤따르는 메시지가 없어도 연결되어 있고 문서가 보이는 동안 30초마다 `sync:heads`를 보내 `lastSeq`가 로컬보다 크면 같은 조회로 채운다. 숨겨진 동안은 보내지 않고, 다시 보이는 순간·연결·재연결 때 1회 보낸다.
 
-**연결 수명.** 서버는 액세스 토큰이 만료되면 연결을 끊는다. 클라이언트는 `connect_error`가 `unauthorized`이면 refresh 후 새 토큰으로 다시 연결한다. 로그아웃·계열 폐기도 `session:<familyId>`의 소켓을 끊는다.
+**재연결 증분 동기화(B2).** `session:ready`를 받기 전에는 동기화를 시작하지 않는다(서버가 모든 `conversation:` 방 가입을 마친 뒤에만 이벤트가 오므로, 이후의 조회와 실시간 수신 사이에 구멍이 없다). 헤드 H와 캐시의 마지막 seq L의 공백 G = H − L에 따라:
+
+| 공백 크기 | 요청 수 | 동작 |
+| --- | --- | --- |
+| ≤ 500건 | 정방향 `ceil(G / 100)`회(최대 5) | `afterSeq=L`부터 100건씩 `hasMore`가 거짓일 때까지. 공백 전부를 채운다. |
+| 500건 초과 | 역방향 5회 | 최신 100건(`limit=100`)부터 `beforeSeq`로 500건을 받는다. 그 아래 구간은 경계로 남는다. |
+| 경계 복구 | 스크롤할 때마다 `ceil((G − 500) / 100)`회 | 경계 마커가 보이면 `beforeSeq`로 100건씩 역방향으로 채우다가 L+1에 닿으면 경계를 지운다. |
+
+경계 뒤 구간은 누락이 아니라 "아직 받지 않은 구간"이며, 스크롤하면 빠짐없이 채워진다.
+
+**연결 수명.** 액세스 토큰이 만료되기 전에 클라이언트는 refresh로 새 토큰을 받고 `auth:refresh`로 **연결을 유지한 채** 재인증한다(B3). 서버의 만료 타이머는 갱신에 실패한 소켓만 끊는 안전장치다. 로그아웃·계열 폐기는 `session:<familyId>`의 소켓을 끊는다. 핸드셰이크가 `unauthorized`로 거부되면(만료·폐기) refresh 후 새 토큰으로 다시 연결한다.
 
 ## 응답 헤더
 

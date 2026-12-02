@@ -53,21 +53,27 @@ export async function failRefresh(
   });
 }
 
-export type RoomsRequest = { status: number; authorization: string | null };
+export type RoomRequest = { status: number; authorization: string | null };
 
 /**
- * Answers the next GET /api/rooms with 401, as if the access token had just expired, and
- * records every GET /api/rooms with its Authorization header and status.
+ * Answers the next GET /api/rooms/:id (the room detail the room screen reads, C1) with 401, as
+ * if the access token had just expired, and records every such request with its Authorization
+ * header and status.
  */
-export async function expireAccessTokenOnNextRoomsRequest(
+export async function expireAccessTokenOnNextRoomDetail(
   page: Page,
-): Promise<RoomsRequest[]> {
-  const seen: RoomsRequest[] = [];
+): Promise<RoomRequest[]> {
+  const seen: RoomRequest[] = [];
   let expired = false;
-  const isRooms = (url: string, method: string): boolean =>
-    new URL(url).pathname === "/api/rooms" && method === "GET";
-  await page.route("**/api/rooms", async (route) => {
-    if (expired || route.request().method() !== "GET") return route.continue();
+  const isRoomDetail = (url: string, method: string): boolean =>
+    /^\/api\/rooms\/[^/]+$/.test(new URL(url).pathname) && method === "GET";
+  await page.route("**/api/rooms/*", async (route) => {
+    if (
+      expired ||
+      route.request().method() !== "GET" ||
+      !isRoomDetail(route.request().url(), "GET")
+    )
+      return route.continue();
     expired = true;
     return route.fulfill({
       status: 401,
@@ -79,7 +85,7 @@ export async function expireAccessTokenOnNextRoomsRequest(
   });
   page.on("response", (response) => {
     const request = response.request();
-    if (isRooms(request.url(), request.method()))
+    if (isRoomDetail(request.url(), request.method()))
       seen.push({
         status: response.status(),
         authorization: request.headers()["authorization"] ?? null,

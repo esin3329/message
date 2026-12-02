@@ -31,7 +31,7 @@ describe("api fetch wrapper: 401 -> refresh -> one retry", () => {
       session: { accessToken: "new", expiresAt: Date.now() + 900_000 },
     });
 
-    const response = await api.api.rooms.$get();
+    const response = await api.api.rooms.$get({ query: {} });
     expect(response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(authorizationOf(fetchMock.mock.calls[0]!)).toBe("Bearer old");
@@ -45,7 +45,7 @@ describe("api fetch wrapper: 401 -> refresh -> one retry", () => {
       status: "ok",
       session: { accessToken: "new", expiresAt: Date.now() + 900_000 },
     });
-    const response = await api.api.rooms.$get();
+    const response = await api.api.rooms.$get({ query: {} });
     expect(response.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -56,7 +56,7 @@ describe("api fetch wrapper: 401 -> refresh -> one retry", () => {
       status: "rejected",
       reason: "expired",
     });
-    const response = await api.api.rooms.$get();
+    const response = await api.api.rooms.$get({ query: {} });
     expect(response.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -66,7 +66,7 @@ describe("api fetch wrapper: 401 -> refresh -> one retry", () => {
     vi.spyOn(authSession, "recoverFromUnauthorized").mockResolvedValue({
       status: "unavailable",
     });
-    await expect(api.api.rooms.$get()).rejects.toBeInstanceOf(
+    await expect(api.api.rooms.$get({ query: {} })).rejects.toBeInstanceOf(
       RefreshUnavailableError,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);

@@ -20,6 +20,12 @@ const hub = vi.hoisted(() => ({
   live: new Set<(message: unknown) => void>(),
   heads: new Set<(rooms: { roomId: string; lastSeq: number }[]) => void>(),
   roomsGet: vi.fn(),
+  roomGet: vi.fn(),
+  roomPatch: vi.fn(),
+  roomDelete: vi.fn(),
+  joinPost: vi.fn(),
+  leaveDelete: vi.fn(),
+  readPut: vi.fn(),
   messagesGet: vi.fn(),
 }));
 
@@ -34,7 +40,16 @@ vi.mock("../api", () => ({
     api: {
       rooms: Object.assign(
         { $get: hub.roomsGet },
-        { ":id": { messages: { $get: hub.messagesGet } } },
+        {
+          ":id": {
+            $get: hub.roomGet,
+            $patch: hub.roomPatch,
+            $delete: hub.roomDelete,
+            read: { $put: hub.readPut },
+            messages: { $get: hub.messagesGet },
+            members: { me: { $post: hub.joinPost, $delete: hub.leaveDelete } },
+          },
+        },
       ),
     },
   },
@@ -54,6 +69,10 @@ vi.mock("../socket", () => ({
     hub.heads.add(listener);
     return () => hub.heads.delete(listener);
   },
+  onSessionReady: () => () => {},
+  onRoomUpdated: () => () => {},
+  onRoomDeleted: () => () => {},
+  onMemberChanged: () => () => {},
 }));
 // Virtuoso renders nothing in jsdom (no layout); a plain list keeps the rows observable.
 vi.mock("react-virtuoso", () => ({
@@ -72,12 +91,15 @@ vi.mock("react-virtuoso", () => ({
   ),
 }));
 
+// C1: the room screen now reads one room (GET /api/rooms/:id), not the whole list.
 const room = {
   id: "room-1",
   name: "잡담방",
   createdAt: "2026-01-01T00:00:00.000Z",
+  memberCount: 2,
   isMember: true,
-  _count: { members: 2 },
+  role: "member",
+  lastRead: null,
 };
 
 function row(seq: number, extra: Partial<ChatMessage> = {}): ChatMessage {
@@ -147,6 +169,15 @@ describe("RoomPage message flow (B1)", () => {
     sends = [];
     server = [row(1), row(2), row(3)];
     hub.roomsGet.mockResolvedValue({ ok: true, json: async () => [room] });
+    hub.roomGet.mockResolvedValue({ ok: true, json: async () => room });
+    hub.readPut.mockResolvedValue({
+      ok: true,
+      json: async () => ({ lastReadMessageId: null }),
+    });
+    hub.joinPost.mockResolvedValue({ ok: true, json: async () => ({}) });
+    hub.leaveDelete.mockResolvedValue({ ok: true });
+    hub.roomPatch.mockResolvedValue({ ok: true, json: async () => room });
+    hub.roomDelete.mockResolvedValue({ ok: true });
     hub.messagesGet.mockImplementation(
       async ({ query }: { query: { afterSeq?: string } }) => {
         if (query.afterSeq === undefined)

@@ -2,6 +2,9 @@ import { io, type Socket } from "socket.io-client";
 import type {
   ChatMessage,
   ClientToServerEvents,
+  MemberChanged,
+  RoomDeleted,
+  RoomUpdated,
   ServerToClientEvents,
 } from "@repo/api/socket-types";
 import { apiOrigin } from "./apiOrigin";
@@ -16,8 +19,14 @@ import {
 } from "./sendQueue";
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
+type ReadyListener = (rooms: RoomHead[]) => void;
 let socket: AppSocket | null = null;
 const listeners = new Set<SocketListener>();
+const readyListeners = new Set<ReadyListener>();
+// Heads of the connection that is (or was last) current, or null until its session:ready
+// arrived. A page that mounts after the event syncs from these instead of waiting a full
+// heads interval (B2).
+let readyHeads: RoomHead[] | null = null;
 const ackTimeoutMs = 10_000;
 
 // B1: sync:heads while connected and visible (see messageSync.ts). The poller is independent of
@@ -100,10 +109,19 @@ export function connectSocket(token: string): AppSocket {
   socket = created;
   bindQueueTransport(token);
   created.on("connect", () => {
+    // A fresh handshake means the old heads are gone until the next session:ready (B2).
+    readyHeads = null;
     for (const listener of listeners) listener(created);
     // Resend what was waiting for a connection, and compare room heads once (B1).
     sendTransportStateChanged();
     headsPoller.update();
+  });
+  // B2/E1: setup finished — every conversation room is joined, so an incremental read that
+  // starts now cannot miss a message between the join and the read. Clients use the heads as
+  // the anchor of the reconnect sync.
+  created.on("session:ready", (ready) => {
+    readyHeads = ready.rooms;
+    for (const listener of readyListeners) listener(ready.rooms);
   });
   // A handshake refused as `unauthorized` means the token we sent is stale (missed refresh,
   // laptop sleep, ...). Refresh it and reconnect with the new one; if the refresh cannot run
@@ -145,6 +163,37 @@ export function onRoomHeads(listener: (rooms: RoomHead[]) => void): () => void {
   return headsPoller.subscribe(listener);
 }
 
+// B2: heads announced by session:ready — once per connection, right after every room was
+// joined. A listener attached after the event still gets the current connection's heads, so a
+// page that mounts mid-session syncs immediately instead of waiting for the next heads poll.
+export function onSessionReady(listener: ReadyListener): () => void {
+  readyListeners.add(listener);
+  if (socket?.connected && readyHeads) listener(readyHeads);
+  return () => {
+    readyListeners.delete(listener);
+  };
+}
+
+// B3: a rotated token re-authenticates the live connection instead of reconnecting. Only a
+// socket that is actually connected can use the event; otherwise the (fresh) token goes into
+// a normal handshake.
+export function refreshSocketAuth(token: string): void {
+  if (!socket || !socket.connected) {
+    connectSocket(token);
+    return;
+  }
+  socket.timeout(ackTimeoutMs).emit("auth:refresh", { token }, (error) => {
+    if (error) {
+      // The ack did not come back in time; fall back to a reconnect with the new token.
+      connectSocket(token);
+    }
+  });
+  // Keep the handshake token in sync, so a later reconnect uses the newest token either way.
+  const auth = socket.auth;
+  if (typeof auth === "object" && auth !== null && "token" in auth)
+    auth.token = token;
+}
+
 export function onSocketConnect(listener: SocketListener): () => void {
   listeners.add(listener);
   if (socket?.connected) listener(socket);
@@ -169,5 +218,53 @@ export function onNewMessage(
     unsubscribe();
     attached?.off("message:new", listener);
     attached = null;
+  };
+}
+
+// C3: room lifecycle notices. One listener per event name, attached like onNewMessage.
+type ServerEventPayloadMap = {
+  "room:updated": RoomUpdated;
+  "room:deleted": RoomDeleted;
+  "member:joined": MemberChanged;
+  "member:left": MemberChanged;
+};
+function onServerEvent<EventName extends keyof ServerEventPayloadMap>(
+  event: EventName,
+  listener: (payload: ServerEventPayloadMap[EventName]) => void,
+): () => void {
+  let attached: AppSocket | null = null;
+  const unsubscribe = onSocketConnect((connected) => {
+    if (attached === connected) return;
+    attached?.off(event, listener as never);
+    attached = connected;
+    attached.on(event, listener as never);
+  });
+  return () => {
+    unsubscribe();
+    attached?.off(event, listener as never);
+    attached = null;
+  };
+}
+
+export function onRoomUpdated(
+  listener: (update: RoomUpdated) => void,
+): () => void {
+  return onServerEvent("room:updated", listener);
+}
+
+export function onRoomDeleted(
+  listener: (update: RoomDeleted) => void,
+): () => void {
+  return onServerEvent("room:deleted", listener);
+}
+
+export function onMemberChanged(
+  listener: (change: MemberChanged) => void,
+): () => void {
+  const offJoined = onServerEvent("member:joined", listener);
+  const offLeft = onServerEvent("member:left", listener);
+  return () => {
+    offJoined();
+    offLeft();
   };
 }

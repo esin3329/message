@@ -18,7 +18,7 @@ export async function signIn(page: Page, account: Account): Promise<void> {
   await page.getByRole("button", { name: "로그인", exact: true }).click();
   await expect(page).toHaveURL(/\/rooms$/);
   await expect(
-    page.getByRole("heading", { name: "공개 대화방" }),
+    page.getByRole("heading", { name: "둘러보기" }),
   ).toBeVisible();
 }
 
@@ -111,7 +111,7 @@ export async function backToRoomList(page: Page): Promise<void> {
   await page.getByRole("link", { name: "대화방 목록으로" }).click();
   await expect(page).toHaveURL(/\/rooms$/);
   await expect(
-    page.getByRole("heading", { name: "공개 대화방" }),
+    page.getByRole("heading", { name: "둘러보기" }),
   ).toBeVisible();
 }
 

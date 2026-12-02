@@ -7,13 +7,21 @@ import { limitRequests, roomCreateLimiter } from "../lib/rateLimit.js";
 import { requireAuth, type AuthVariables } from "../middleware/auth.js";
 import {
   createRoom,
+  deleteRoom,
+  getRoomDetail,
   joinRoom,
+  leaveRoom,
   listRoomMessages,
   listRoomMessagesBySeq,
   listRooms,
+  markRoomRead,
+  renameRoom,
 } from "../services/room.service.js";
 
 const roomNameSchema = z.object({ name: z.string().trim().min(1).max(80) });
+const readMarkSchema = z.object({
+  messageId: z.string().trim().min(1).max(64),
+});
 const paramsSchema = z.object({ id: z.string().min(1).max(64) });
 const seqParam = z
   .string()
@@ -43,7 +51,16 @@ const messageQuerySchema = z
           query.limit !== undefined)
       ),
   );
+// C2: keyset pagination, sort order, name search, and the caller's own rooms.
+const listQuerySchema = z.object({
+  cursor: z.string().min(1).max(200).optional(),
+  limit: limitParam.optional(),
+  sort: z.enum(["active", "new"]).optional(),
+  q: z.string().trim().min(1).max(80).optional(),
+  mine: z.enum(["true", "false"]).optional(),
+});
 const defaultSliceLimit = 100;
+const defaultListLimit = 30;
 const roomParams = zValidator("param", paramsSchema, (result, c) => {
   if (!result.success)
     return c.json(
@@ -58,10 +75,24 @@ const roomName = zValidator("json", roomNameSchema, (result, c) => {
       400,
     );
 });
+const readMark = zValidator("json", readMarkSchema, (result, c) => {
+  if (!result.success)
+    return c.json(
+      errorBody("INVALID_INPUT", "읽음 위치가 올바르지 않습니다"),
+      400,
+    );
+});
 const messageCursor = zValidator("query", messageQuerySchema, (result, c) => {
   if (!result.success)
     return c.json(
       errorBody("INVALID_INPUT", "메시지 조회 조건이 올바르지 않습니다"),
+      400,
+    );
+});
+const roomListQuery = zValidator("query", listQuerySchema, (result, c) => {
+  if (!result.success)
+    return c.json(
+      errorBody("INVALID_INPUT", "대화방 목록 조회 조건이 올바르지 않습니다"),
       400,
     );
 });
@@ -74,7 +105,18 @@ const roomCreateLimit = limitRequests<{ Variables: AuthVariables }>(
 
 const rooms = new Hono<{ Variables: AuthVariables }>()
   .use("*", requireAuth)
-  .get("/", async (c) => c.json(await listRooms(c.get("userId"))))
+  .get("/", roomListQuery, async (c) => {
+    const { cursor, limit, sort, q, mine } = c.req.valid("query");
+    return c.json(
+      await listRooms(c.get("userId"), {
+        cursor,
+        limit: limit ?? defaultListLimit,
+        sort: sort ?? "active",
+        ...(q ? { q } : {}),
+        mine: mine === "true",
+      }),
+    );
+  })
   .post("/", roomName, roomCreateLimit, async (c) => {
     const userId = c.get("userId");
     const room = await createRoom(userId, c.req.valid("json").name.trim());
@@ -83,12 +125,70 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
       .socketsJoin(`conversation:${room.id}`);
     return c.json(room, 201);
   })
+  // C1: one room for the room screen, instead of the whole list.
+  .get("/:id", roomParams, async (c) =>
+    c.json(await getRoomDetail(c.get("userId"), c.req.valid("param").id)),
+  )
   .post("/:id/members/me", roomParams, async (c) => {
     const membership = await joinRoom(c.get("userId"), c.req.valid("param").id);
-    getRealtimeServer()
-      ?.in(`user:${c.get("userId")}`)
-      .socketsJoin(`conversation:${membership.roomId}`);
+    const io = getRealtimeServer();
+    io?.in(`user:${c.get("userId")}`).socketsJoin(
+      `conversation:${membership.roomId}`,
+    );
+    // C3: the room learns about a first join only; re-joins are idempotent.
+    if (membership.joined)
+      io?.to(`conversation:${membership.roomId}`).emit("member:joined", {
+        roomId: membership.roomId,
+        userId: membership.userId,
+        memberCount: membership.memberCount,
+      });
     return c.json(membership, 201);
+  })
+  // C3: self-leave. The caller's sockets drop the conversation room and the room is told.
+  .delete("/:id/members/me", roomParams, async (c) => {
+    const left = await leaveRoom(c.get("userId"), c.req.valid("param").id);
+    const io = getRealtimeServer();
+    io?.to(`conversation:${left.roomId}`).emit("member:left", {
+      roomId: left.roomId,
+      userId: left.userId,
+      memberCount: left.memberCount,
+    });
+    io?.in(`user:${left.userId}`).socketsLeave(`conversation:${left.roomId}`);
+    return c.body(null, 204);
+  })
+  // C3: owner-only rename.
+  .patch("/:id", roomParams, roomName, async (c) => {
+    const room = await renameRoom(
+      c.get("userId"),
+      c.req.valid("param").id,
+      c.req.valid("json").name.trim(),
+    );
+    getRealtimeServer()
+      ?.to(`conversation:${room.id}`)
+      .emit("room:updated", { roomId: room.id, name: room.name });
+    return c.json(room);
+  })
+  // C3: owner-only soft delete. Everyone's sockets drop the room after the notice.
+  .delete("/:id", roomParams, async (c) => {
+    const roomId = c.req.valid("param").id;
+    await deleteRoom(c.get("userId"), roomId);
+    const io = getRealtimeServer();
+    io?.to(`conversation:${roomId}`).emit("room:deleted", { roomId });
+    io?.in(`conversation:${roomId}`).socketsLeave(`conversation:${roomId}`);
+    return c.body(null, 204);
+  })
+  // C4: advance the caller's read position (monotonic).
+  .put("/:id/read", roomParams, readMark, async (c) => {
+    const userId = c.get("userId");
+    const roomId = c.req.valid("param").id;
+    try {
+      const mark = await markRoomRead(userId, roomId, c.req.valid("json").messageId);
+      return c.json(mark);
+    } catch (error) {
+      if (error instanceof ApiError)
+        return c.json(errorBody(error.code, error.message), error.status);
+      throw error;
+    }
   })
   .get("/:id/messages", roomParams, messageCursor, async (c) => {
     try {
