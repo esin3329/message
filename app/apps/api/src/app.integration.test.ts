@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   io as createSocketClient,
   type Socket as ClientSocket,
@@ -67,6 +67,10 @@ async function registerAndLogin(username: string): Promise<LoginResult> {
 }
 
 describe("SQLite-backed authentication and room access", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   afterAll(async () => {
     testOwnerSocket?.disconnect();
     testMemberSocket?.disconnect();
@@ -164,6 +168,9 @@ describe("SQLite-backed authentication and room access", () => {
     if (!replacementCookie)
       throw new Error("refresh did not rotate the cookie");
 
+    // A1: a replay inside the 120 s grace window is a lost-response retry, not theft;
+    // the family is revoked once the window has passed.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 121_000 });
     const replay = await app.request("/api/auth/refresh", {
       method: "POST",
       headers: { Cookie: account.cookie },
@@ -223,6 +230,9 @@ describe("SQLite-backed authentication and room access", () => {
         headers: { Cookie: owner.cookie },
       });
       expect(refresh.status).toBe(200);
+      // A1: a replay inside the 120 s grace window is a lost-response retry, not theft;
+      // the family is revoked once the window has passed.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 121_000 });
       const replay = await app.request("/api/auth/refresh", {
         method: "POST",
         headers: { Cookie: owner.cookie },

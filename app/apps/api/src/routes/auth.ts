@@ -145,7 +145,11 @@ const auth = new Hono<{ Variables: AuthVariables }>()
     loginFailureTracker.reset(account);
     const session = await createSession(user.id);
     putRefreshCookie(c, session.refreshToken);
-    return c.json({ accessToken: session.accessToken, user });
+    return c.json({
+      accessToken: session.accessToken,
+      expiresAt: session.expiresAt,
+      user,
+    });
   })
   .post("/refresh", refreshLimit, async (c) => {
     const token = getCookie(c, refreshCookie);
@@ -167,12 +171,35 @@ const auth = new Hono<{ Variables: AuthVariables }>()
         sameSite: "Strict",
       });
       return c.json(
-        errorBody("INVALID_SESSION", "세션을 복원할 수 없습니다"),
+        result.status === "reused"
+          ? errorBody("SESSION_REUSED", "세션을 복원할 수 없습니다")
+          : errorBody("INVALID_SESSION", "세션을 복원할 수 없습니다"),
         401,
       );
     }
+    if (result.grace) {
+      // The grace window replays a rotation, so who asked is the only signal that can tell a
+      // lost response from a stolen token afterwards (A1).
+      let address = "unknown";
+      try {
+        address = getConnInfo(c).remote.address ?? address;
+      } catch {
+        address = "unknown";
+      }
+      console.warn(
+        JSON.stringify({
+          event: "refresh.grace",
+          familyId: result.familyId,
+          ip: address,
+          userAgent: c.req.header("User-Agent") ?? "",
+        }),
+      );
+    }
     putRefreshCookie(c, result.refreshToken);
-    return c.json({ accessToken: result.accessToken });
+    return c.json({
+      accessToken: result.accessToken,
+      expiresAt: result.expiresAt,
+    });
   })
   .post("/logout", async (c) => {
     const familyId = await revokeRefreshToken(getCookie(c, refreshCookie));

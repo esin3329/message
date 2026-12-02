@@ -5,6 +5,7 @@ import type {
   ServerToClientEvents,
 } from "@repo/api/socket-types";
 import { apiOrigin } from "./apiOrigin";
+import { authSession } from "./authSession";
 import { markSocketActive } from "./socketLifecycle";
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
@@ -28,6 +29,16 @@ export function connectSocket(token: string): AppSocket {
   socket = created;
   created.on("connect", () => {
     for (const listener of listeners) listener(created);
+  });
+  // A handshake refused as `unauthorized` means the token we sent is stale (missed refresh,
+  // laptop sleep, ...). Refresh it and reconnect with the new one; if the refresh cannot run
+  // now, the auth layer retries and reconnects through its own session event (A2).
+  created.on("connect_error", (error) => {
+    if (error.message !== "unauthorized" || socket !== created) return;
+    void authSession.refresh().then((result) => {
+      if (result.status === "ok" && socket === created)
+        connectSocket(result.session.accessToken);
+    });
   });
   // The server disconnects the socket when the handshaken access token expires. By then a refresh
   // has already stored the replacement token in auth, so re-handshake immediately instead of
