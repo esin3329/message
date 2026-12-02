@@ -20,6 +20,7 @@ import { ReloginDialog } from "../components/ReloginDialog";
 import { hasActiveSocket } from "../socketLifecycle";
 import type { User } from "../types";
 import { rateLimitMessage } from "../rateLimitMessage";
+import { clearSendQueue, keepSendQueueFor } from "../sendQueue";
 
 export type Credentials = { username: string; password: string };
 type AuthValue = {
@@ -118,6 +119,8 @@ export function AuthProvider({
           const captured = generation.current;
           const changed = activeUserId.current !== event.user.id;
           if (changed) queryClient.clear();
+          // The queued text belongs to the user who typed it (B1).
+          keepSendQueueFor(event.user.id);
           activeUserId.current = event.user.id;
           setUser(event.user);
           setReloginRequired(false);
@@ -159,6 +162,7 @@ export function AuthProvider({
         const restoredUser = (await me.json()).user;
         if (!alive()) return;
         if (activeUserId.current !== restoredUser.id) queryClient.clear();
+        keepSendQueueFor(restoredUser.id);
         activeUserId.current = restoredUser.id;
         setUser(restoredUser);
         const { connectSocket } = await import("../socket");
@@ -210,6 +214,9 @@ export function AuthProvider({
     if (captured !== generation.current) return;
     // The same user signing in again (re-login dialog) keeps the cache; another user starts clean.
     if (activeUserId.current !== data.user.id) queryClient.clear();
+    // Another user signing in takes over without the previous user's queued messages; the same
+    // user (re-login dialog, expired session) keeps them (B1).
+    keepSendQueueFor(data.user.id);
     activeUserId.current = data.user.id;
     authSession.signIn(data.user, toSession(data.accessToken, data.expiresAt));
     setUser(data.user);
@@ -245,6 +252,8 @@ export function AuthProvider({
     authSession.signOut();
     activeUserId.current = null;
     queryClient.clear();
+    // Explicit logout: queued messages must not outlive the session (B1).
+    clearSendQueue();
     // Skip the socket chunk entirely when this lifecycle never created a socket (N07).
     if (hasActiveSocket()) {
       const { getSocket, disconnectSocket } = await import("../socket");

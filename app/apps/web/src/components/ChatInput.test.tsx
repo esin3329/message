@@ -2,17 +2,37 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatInput } from "./ChatInput";
+import {
+  bindSendTransport,
+  clearSendQueue,
+  type SendOutcome,
+} from "../sendQueue";
 
-const { emit, getSocket } = vi.hoisted(() => ({
-  emit: vi.fn(),
-  getSocket: vi.fn(),
-}));
-vi.mock("../socket", () => ({ getSocket }));
+// 전송은 보낼 큐(sendQueue)를 거치므로, 소켓 대신 큐의 전송 계층을 모의한다.
+const send = vi.fn();
 
-type Ack = (error: Error | null, result?: { id: string }) => void;
+function bindConnectedTransport(): void {
+  send.mockReset();
+  send.mockImplementation(
+    (_payload: unknown, done: (outcome: SendOutcome) => void) =>
+      done({
+        kind: "ok",
+        message: {
+          id: "message-1",
+          roomId: "room-1",
+          senderId: "user-1",
+          seq: 1,
+          text: "",
+          createdAt: new Date().toISOString(),
+          sender: { id: "user-1", username: "tester" },
+        },
+      }),
+  );
+  bindSendTransport({ userId: "user-1", isConnected: () => true, send });
+}
 
 function renderComposer(): HTMLTextAreaElement {
-  render(<ChatInput roomId="room-1" onSent={() => {}} />);
+  render(<ChatInput roomId="room-1" userId="user-1" onSent={() => {}} />);
   return screen.getByLabelText("메시지 입력");
 }
 
@@ -26,18 +46,13 @@ function mockCoarsePointer(coarse: boolean): void {
 
 describe("메시지 입력창 키 처리", () => {
   beforeEach(() => {
-    emit.mockReset();
-    emit.mockImplementation((_event: string, _payload: unknown, ack: Ack) =>
-      ack(null, { id: "message-1" }),
-    );
-    getSocket.mockReturnValue({
-      connected: true,
-      timeout: () => ({ emit }),
-    });
+    bindConnectedTransport();
     mockCoarsePointer(false);
   });
   afterEach(() => {
     cleanup();
+    clearSendQueue();
+    bindSendTransport(null);
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -46,10 +61,9 @@ describe("메시지 입력창 키 처리", () => {
     const user = userEvent.setup();
     const input = renderComposer();
     await user.type(input, "안녕하세요{Enter}");
-    expect(emit).toHaveBeenCalledTimes(1);
-    expect(emit).toHaveBeenCalledWith(
-      "message:send",
-      { roomId: "room-1", text: "안녕하세요" },
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      { roomId: "room-1", text: "안녕하세요", clientId: expect.any(String) },
       expect.any(Function),
     );
     expect(input.value).toBe("");
@@ -59,7 +73,7 @@ describe("메시지 입력창 키 처리", () => {
     const user = userEvent.setup();
     const input = renderComposer();
     await user.type(input, "첫째 줄{Shift>}{Enter}{/Shift}둘째 줄");
-    expect(emit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
     expect(input.value).toBe("첫째 줄\n둘째 줄");
   });
 
@@ -67,14 +81,14 @@ describe("메시지 입력창 키 처리", () => {
     const input = renderComposer();
     fireEvent.change(input, { target: { value: "ㅎ" } });
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-    expect(emit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("keyCode 229인 Enter는 무시한다", () => {
     const input = renderComposer();
     fireEvent.change(input, { target: { value: "한" } });
     fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(emit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("Safari처럼 compositionend 뒤에 오는 Enter keydown도 무시하고, 그다음 Enter는 전송한다", () => {
@@ -84,11 +98,11 @@ describe("메시지 입력창 키 처리", () => {
     fireEvent.compositionStart(input);
     fireEvent.compositionEnd(input);
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(emit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(0);
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(emit).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("터치 기기에서는 Enter가 줄바꿈이고 키보드 힌트도 그에 맞는다", () => {
@@ -97,7 +111,7 @@ describe("메시지 입력창 키 처리", () => {
     fireEvent.change(input, { target: { value: "모바일" } });
     const notPrevented = fireEvent.keyDown(input, { key: "Enter" });
     expect(notPrevented).toBe(true);
-    expect(emit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
     expect(input.getAttribute("enterkeyhint")).toBe("enter");
   });
 
@@ -108,7 +122,7 @@ describe("메시지 입력창 키 처리", () => {
 
 describe("글자 수 안내", () => {
   beforeEach(() => {
-    getSocket.mockReturnValue(null);
+    bindSendTransport(null);
     mockCoarsePointer(false);
   });
   afterEach(() => {
