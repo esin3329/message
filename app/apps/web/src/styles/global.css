@@ -534,6 +534,33 @@ p {
   font-size: 0.64rem;
   white-space: nowrap;
 }
+.message-sending .message-body {
+  opacity: 0.7;
+}
+.message-delivery {
+  grid-column: 1 / -1;
+  color: var(--color-fg-muted);
+  font-size: 0.68rem;
+}
+.message-delivery-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.6rem;
+  color: var(--color-danger);
+}
+.message-delivery-actions {
+  display: inline-flex;
+  gap: 0.4rem;
+}
+.message-delivery-actions button {
+  padding: 0.15rem 0.55rem;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 0.68rem;
+}
 .conversation-empty {
   display: grid;
   height: 100%;

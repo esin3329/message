@@ -7,10 +7,80 @@ import type {
 import { apiOrigin } from "./apiOrigin";
 import { authSession } from "./authSession";
 import { markSocketActive } from "./socketLifecycle";
+import { HeadsPoller, type HeadsResult, type RoomHead } from "./messageSync";
+import {
+  bindSendTransport,
+  resolveQueuedFromLive,
+  sendTransportStateChanged,
+  type SendOutcome,
+} from "./sendQueue";
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
 let socket: AppSocket | null = null;
 const listeners = new Set<SocketListener>();
+const ackTimeoutMs = 10_000;
+
+// B1: sync:heads while connected and visible (see messageSync.ts). The poller is independent of
+// the socket object so it survives reconnects; it only asks the current socket.
+const headsPoller = new HeadsPoller({
+  isConnected: () => socket?.connected ?? false,
+  isVisible: () => document.visibilityState !== "hidden",
+  request: () =>
+    new Promise<HeadsResult>((resolve) => {
+      if (!socket?.connected) {
+        resolve({ kind: "failed" });
+        return;
+      }
+      socket.timeout(ackTimeoutMs).emit("sync:heads", (error, result) => {
+        if (error || !result) resolve({ kind: "failed" });
+        else if ("error" in result)
+          resolve({
+            kind:
+              result.error.code === "SESSION_SETUP_PENDING"
+                ? "pending"
+                : "failed",
+          });
+        else resolve({ kind: "ok", rooms: result.rooms });
+      });
+    }),
+});
+document.addEventListener("visibilitychange", () => headsPoller.update());
+
+// The access token's subject is the user the socket acts as; queued text of anyone else is
+// never sent on it.
+function userIdFromToken(token: string): string {
+  try {
+    const payload = token.split(".")[1] ?? "";
+    const claims: unknown = JSON.parse(
+      atob(payload.replace(/-/g, "+").replace(/_/g, "/")),
+    );
+    if (typeof claims === "object" && claims !== null && "sub" in claims)
+      return typeof claims.sub === "string" ? claims.sub : "";
+  } catch {
+    // Not a decodable token: nothing is sent for it.
+  }
+  return "";
+}
+
+function bindQueueTransport(token: string): void {
+  bindSendTransport({
+    userId: userIdFromToken(token),
+    isConnected: () => socket?.connected ?? false,
+    send: (payload, done) => {
+      socket
+        ?.timeout(ackTimeoutMs)
+        .emit("message:send", payload, (timeoutError, result) => {
+          let outcome: SendOutcome;
+          if (timeoutError || !result) outcome = { kind: "timeout" };
+          else if ("error" in result) {
+            const { code, message, retryAfterMs } = result.error;
+            outcome = { kind: "error", code, message, retryAfterMs };
+          } else outcome = { kind: "ok", message: result };
+          done(outcome);
+        });
+    },
+  });
+}
 
 export function connectSocket(token: string): AppSocket {
   markSocketActive(true);
@@ -18,6 +88,7 @@ export function connectSocket(token: string): AppSocket {
     const auth = socket.auth;
     if (typeof auth === "object" && auth !== null && "token" in auth)
       auth.token = token;
+    bindQueueTransport(token);
     socket.connect();
     return socket;
   }
@@ -27,8 +98,12 @@ export function connectSocket(token: string): AppSocket {
     reconnection: true,
   }) as AppSocket;
   socket = created;
+  bindQueueTransport(token);
   created.on("connect", () => {
     for (const listener of listeners) listener(created);
+    // Resend what was waiting for a connection, and compare room heads once (B1).
+    sendTransportStateChanged();
+    headsPoller.update();
   });
   // A handshake refused as `unauthorized` means the token we sent is stale (missed refresh,
   // laptop sleep, ...). Refresh it and reconnect with the new one; if the refresh cannot run
@@ -40,10 +115,13 @@ export function connectSocket(token: string): AppSocket {
         connectSocket(result.session.accessToken);
     });
   });
+  created.on("message:new", resolveQueuedFromLive);
   // The server disconnects the socket when the handshaken access token expires. By then a refresh
   // has already stored the replacement token in auth, so re-handshake immediately instead of
   // waiting for the next scheduled refresh (a revoked session simply fails the new handshake).
   created.on("disconnect", (reason) => {
+    sendTransportStateChanged();
+    headsPoller.update();
     if (reason === "io server disconnect" && socket === created)
       created.connect();
   });
@@ -58,6 +136,13 @@ export function disconnectSocket(): void {
   socket?.disconnect();
   socket = null;
   markSocketActive(false);
+  bindSendTransport(null);
+  headsPoller.update();
+}
+
+// Room heads from each periodic or reconnect sync:heads answer (B1).
+export function onRoomHeads(listener: (rooms: RoomHead[]) => void): () => void {
+  return headsPoller.subscribe(listener);
 }
 
 export function onSocketConnect(listener: SocketListener): () => void {

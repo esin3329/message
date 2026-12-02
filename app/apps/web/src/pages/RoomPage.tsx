@@ -16,13 +16,32 @@ import { Link, useNavigate, useParams } from "react-router";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { api } from "../api";
 import { ChatInput } from "../components/ChatInput";
-import { MessageBubble } from "../components/MessageBubble";
+import {
+  MessageBubble,
+  type MessageDelivery,
+} from "../components/MessageBubble";
 import { ThemeToggle } from "../components/Inputs";
 import { useAuth } from "../hooks/AuthContext";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
-import type { ChatMessage, MessagePage, Room } from "../types";
+import { RoomSeqSync } from "../messageSync";
+import {
+  dropSentMessages,
+  keepSendQueueFor,
+  removeQueued,
+  retryQueued,
+  subscribeSendConfirmed,
+  useSendQueue,
+} from "../sendQueue";
+import type { ChatMessage, MessagePage, MessageSlice, Room } from "../types";
+
+// A message list entry: a stored row, or the sender's own entry that is still being delivered.
+type MessageRow = {
+  key: string;
+  message: ChatMessage;
+  delivery?: MessageDelivery;
+};
 
 export default function RoomPage(): ReactElement {
   const { roomId = "" } = useParams();
@@ -38,7 +57,26 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [firstItemIndex, setFirstItemIndex] = useState(1_000_000);
   const [isPrepending, setIsPrepending] = useState(false);
   const pendingPrependCount = useRef(0);
-  const [atBottom, setAtBottom] = useState(true);
+  const queue = useSendQueue();
+  // B1: seq bookkeeping for this room. A live message that skips ahead, a sync:heads answer that
+  // is ahead of us, or a reconnect all end in an afterSeq read whose rows are handed to the same
+  // merge path as live messages, so the list shows each message exactly once.
+  const [seqSync] = useState(
+    () =>
+      new RoomSeqSync({
+        fetchAfter: async (afterSeq): Promise<MessageSlice> => {
+          const response = await api.api.rooms[":id"].messages.$get({
+            param: { id: roomId },
+            query: { afterSeq: String(afterSeq), limit: "100" },
+          });
+          if (!response.ok) throw new Error("메시지를 불러오지 못했습니다");
+          const slice = await response.json();
+          if (!("hasMore" in slice))
+            throw new Error("메시지 응답 형식이 올바르지 않습니다");
+          return slice;
+        },
+      }),
+  );
   const [liveMessage, setLiveMessage] = useState<{
     id: string;
     label: string;
@@ -68,7 +106,12 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
             ? "대화방 참여자만 메시지를 볼 수 있습니다"
             : "메시지를 불러오지 못했습니다",
         );
-      return response.json();
+      const page = await response.json();
+      if (!("nextCursor" in page))
+        throw new Error("메시지 응답 형식이 올바르지 않습니다");
+      // The newest row of the first page is the baseline for gap detection (B1).
+      if (pageParam === undefined) seqSync.init(page.messages[0]?.seq ?? 0);
+      return page;
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
@@ -87,6 +130,48 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       return true;
     });
   }, [messagesQuery.data]);
+  // The sender's own queued messages follow the stored ones: "sending"/"failed" entries, and
+  // acked rows that the list does not show yet (they keep the stored id as key, so the bubble
+  // does not remount when the list takes over).
+  const userId = user?.id;
+  const username = user?.username;
+  const rows = useMemo(() => {
+    const listed: MessageRow[] = messages.map((message) => ({
+      key: message.id,
+      message,
+    }));
+    if (!userId || !username) return listed;
+    const shown = new Set(messages.map((message) => message.id));
+    for (const item of queue.items) {
+      if (item.roomId !== roomId || item.userId !== userId) continue;
+      if (item.status === "sent" && item.message) {
+        if (!shown.has(item.message.id))
+          listed.push({ key: item.message.id, message: item.message });
+        continue;
+      }
+      if (item.status === "sent") continue;
+      listed.push({
+        key: `local:${item.clientId}`,
+        message: {
+          id: `local:${item.clientId}`,
+          roomId,
+          senderId: userId,
+          seq: 0,
+          text: item.text,
+          createdAt: item.createdAt,
+          sender: { id: userId, username },
+          clientId: item.clientId,
+        },
+        delivery: {
+          status: item.status,
+          note: item.status === "failed" ? item.error : item.notice,
+          onRetry: () => retryQueued(item.clientId),
+          onDelete: () => removeQueued(item.clientId),
+        },
+      });
+    }
+    return listed;
+  }, [messages, queue.items, roomId, userId, username]);
   const hasMore = Boolean(messagesQuery.hasNextPage);
   const refetchMessages = messagesQuery.refetch;
   const fetchOlderPage = messagesQuery.fetchNextPage;
@@ -202,23 +287,33 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     let active = true;
     // Socket code is loaded only after authentication, keeping it out of the public login entry chunk.
     // The persistent socket survives token refresh, so listeners attach to the socket itself rather than a single generation.
-    void import("../socket").then(({ onNewMessage, onSocketConnect }) => {
-      if (!active) return;
-      const offMessages = onNewMessage((message) => updateMessages(message));
-      const offConnect = onSocketConnect(() => {
-        // 재연결 시점의 최신 쿼리 상태를 읽어, 초기 이력이 로드된 경우에만 누락 복구를 위해 다시 가져온다.
-        const state = queryClient.getQueryState(["messages", roomId]);
-        if (!state || state.dataUpdatedAt === 0) return;
-        bufferingHistory.current = true;
-        // Refetch replaced the cache with the server snapshot; merge live messages that
-        // arrived during the fetch so they are not lost (N04).
-        void refetchMessages().finally(settleHistoryBuffer);
-      });
-      cleanup = () => {
-        offMessages();
-        offConnect();
-      };
-    });
+    void import("../socket").then(
+      ({ onNewMessage, onSocketConnect, onRoomHeads }) => {
+        if (!active) return;
+        const offMessages = onNewMessage((message) => {
+          if (message.roomId === roomId) seqSync.observe(message.seq);
+          updateMessages(message);
+        });
+        const offHeads = onRoomHeads((heads) => {
+          const head = heads.find((item) => item.roomId === roomId);
+          if (head) seqSync.onHead(head.lastSeq);
+        });
+        const offConnect = onSocketConnect(() => {
+          // 재연결 시점의 최신 쿼리 상태를 읽어, 초기 이력이 로드된 경우에만 누락 복구를 위해 다시 가져온다.
+          const state = queryClient.getQueryState(["messages", roomId]);
+          if (!state || state.dataUpdatedAt === 0) return;
+          bufferingHistory.current = true;
+          // Refetch replaced the cache with the server snapshot; merge live messages that
+          // arrived during the fetch so they are not lost (N04).
+          void refetchMessages().finally(settleHistoryBuffer);
+        });
+        cleanup = () => {
+          offMessages();
+          offHeads();
+          offConnect();
+        };
+      },
+    );
     return () => {
       active = false;
       cleanup();
@@ -229,7 +324,31 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     refetchMessages,
     queryClient,
     settleHistoryBuffer,
+    seqSync,
   ]);
+
+  useEffect(() => {
+    seqSync.setDeliver(updateMessages);
+  }, [seqSync, updateMessages]);
+  // Another account must never see or send this account's queued text.
+  useEffect(() => {
+    if (userId) keepSendQueueFor(userId);
+  }, [userId]);
+  // An acked own message joins the list through the normal merge path; once the list shows the
+  // stored row, its queue entry is redundant and is dropped (below).
+  useEffect(
+    () =>
+      subscribeSendConfirmed((message) => {
+        if (message.roomId !== roomId) return;
+        seqSync.observe(message.seq);
+        updateMessages(message);
+      }),
+    [roomId, seqSync, updateMessages],
+  );
+  useEffect(() => {
+    if (!queue.items.some((item) => item.status === "sent")) return;
+    dropSentMessages(new Set(messages.map((message) => message.id)));
+  }, [messages, queue.items]);
 
   const join = async (): Promise<void> => {
     const response = await api.api.rooms[":id"].members.me.$post({
@@ -364,34 +483,34 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       ) : (
         <>
           <section className="conversation" aria-label={`${room.name} 메시지`}>
-            {messages.length > 0 ? (
+            {rows.length > 0 ? (
               <Virtuoso
                 key={roomId}
                 ref={listRef}
-                data={messages}
+                data={rows}
                 firstItemIndex={firstItemIndex}
                 alignToBottom
                 initialTopMostItemIndex={
-                  messages.length
-                    ? { index: messages.length - 1, align: "end" }
+                  rows.length
+                    ? { index: rows.length - 1, align: "end" }
                     : undefined
                 }
-                computeItemKey={(_index, message) => message.id}
+                computeItemKey={(_index, row) => row.key}
                 startReached={() => {
                   void loadOlder();
                 }}
-                atBottomStateChange={setAtBottom}
                 followOutput={(isAtBottom) =>
                   isPrepending
                     ? false
-                    : isAtBottom || messages.at(-1)?.senderId === user.id
+                    : isAtBottom || rows.at(-1)?.message.senderId === user.id
                       ? "auto"
                       : false
                 }
-                itemContent={(_index, message) => (
+                itemContent={(_index, row) => (
                   <MessageBubble
-                    message={message}
-                    own={message.senderId === user.id}
+                    message={row.message}
+                    own={row.message.senderId === user.id}
+                    delivery={row.delivery}
                   />
                 )}
                 components={{
@@ -427,14 +546,16 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
           )}
           <ChatInput
             roomId={roomId}
-            onSent={(id) => {
-              const message = messages.find((item) => item.id === id);
-              if (message || atBottom)
+            userId={user.id}
+            onSent={() => {
+              // The optimistic bubble is rendered on the next frame; scroll to it then.
+              requestAnimationFrame(() =>
                 listRef.current?.scrollToIndex({
                   index: "LAST",
                   align: "end",
                   behavior: "auto",
-                });
+                }),
+              );
             }}
           />
         </>

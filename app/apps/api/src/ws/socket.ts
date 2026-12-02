@@ -5,7 +5,9 @@ import { prisma } from "../lib/db.js";
 import { isFamilyRevoked, verifyAccessToken } from "../lib/session.js";
 import { allowedOrigins } from "../lib/constants.js";
 import { messageSendLimiter } from "../lib/rateLimit.js";
+import { listRoomHeads, saveMessage } from "../services/room.service.js";
 import type {
+  ChatMessage,
   ClientToServerEvents,
   InterServerEvents,
   ServerToClientEvents,
@@ -15,6 +17,8 @@ import type {
 const sendSchema = z.object({
   roomId: z.string().min(1).max(64),
   text: z.string().trim().min(1).max(4000),
+  // Optional for now so clients that predate B1 keep working; a given clientId is stored once.
+  clientId: z.uuid().optional(),
 });
 const accessPayloadSchema = z.object({ exp: z.number() });
 const sessionSelect = {
@@ -41,7 +45,16 @@ export type RealtimeSocket = Socket<
   SocketData
 >;
 
-export function attachSocketServer(server: HttpServer): RealtimeServer {
+export type SocketServerOptions = {
+  // Test seam: runs after a message is stored and before it is broadcast. A throw here simulates
+  // a broadcast failure; production never passes it.
+  onBeforeBroadcast?: (message: ChatMessage) => void | Promise<void>;
+};
+
+export function attachSocketServer(
+  server: HttpServer,
+  options: SocketServerOptions = {},
+): RealtimeServer {
   const io = new Server<
     ClientToServerEvents,
     ServerToClientEvents,
@@ -87,6 +100,9 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
     // Register the send handler immediately so client emissions during async setup are not lost (N06).
     socket.on("message:send", (payload, ack) => {
       void handleSend(socket, payload, ack);
+    });
+    socket.on("sync:heads", (ack) => {
+      void handleSyncHeads(socket, ack);
     });
     const expiryTimer = setTimeout(
       () => socket.disconnect(true),
@@ -158,6 +174,35 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
     }
   }
 
+  // B1: periodic high-water comparison. Answers the user's room heads from a single query so a
+  // client that missed the last broadcast of a room finds out without waiting for another message.
+  async function handleSyncHeads(
+    socket: RealtimeSocket,
+    ack: unknown,
+  ): Promise<void> {
+    if (typeof ack !== "function") return;
+    if (!socket.data.validated) {
+      ack({
+        error: {
+          code: "SESSION_SETUP_PENDING",
+          message: "연결 준비 중입니다. 잠시 후 다시 시도해 주세요",
+        },
+      });
+      return;
+    }
+    try {
+      ack({ rooms: await listRoomHeads(socket.data.userId) });
+    } catch (error) {
+      console.error("sync:heads failed", error);
+      ack({
+        error: {
+          code: "INTERNAL_ERROR",
+          message: "동기화 정보를 불러오지 못했습니다",
+        },
+      });
+    }
+  }
+
   async function handleSend(
     socket: RealtimeSocket,
     payload: unknown,
@@ -183,7 +228,11 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
         ack({
           error: {
             code: "INVALID_INPUT",
-            message: "메시지는 1자 이상 4000자 이하여야 합니다",
+            message: parsed.error.issues.some(
+              (issue) => issue.path[0] === "clientId",
+            )
+              ? "메시지 식별자가 올바르지 않습니다"
+              : "메시지는 1자 이상 4000자 이하여야 합니다",
           },
         });
         return;
@@ -243,60 +292,36 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
       }
       // The session is re-validated inside the write transaction, so a revocation that
       // lands after the pre-check rolls the row back instead of persisting a dead session's message.
-      const message = await prisma.$transaction(async (tx) => {
-        const fresh = await tx.session.findUnique({
-          where: { id: socket.data.sessionId },
-          select: { revokedAt: true, expiresAt: true },
-        });
-        if (!fresh || fresh.revokedAt || fresh.expiresAt <= new Date())
-          throw new SessionRevokedError();
-        return tx.message.create({
-          data: {
-            roomId: membership.roomId,
-            senderId: socket.data.userId,
-            text: parsed.data.text,
-          },
-          include: { sender: { select: { id: true, username: true } } },
-        });
-      });
-      const result = {
+      // The key row and the room sequence are written in the same transaction as the message
+      // (B1). A repeated clientId returns the stored row, which is acked and broadcast again so a
+      // sender retry also reaches receivers that missed the first broadcast.
+      const { message } = await saveMessage(
+        {
+          roomId: membership.roomId,
+          senderId: socket.data.userId,
+          text: parsed.data.text,
+          clientId: parsed.data.clientId,
+        },
+        async (tx) => {
+          const fresh = await tx.session.findUnique({
+            where: { id: socket.data.sessionId },
+            select: { revokedAt: true, expiresAt: true },
+          });
+          if (!fresh || fresh.revokedAt || fresh.expiresAt <= new Date())
+            throw new SessionRevokedError();
+        },
+      );
+      const result: ChatMessage = {
         ...message,
         createdAt: message.createdAt.toISOString(),
+        ...(parsed.data.clientId ? { clientId: parsed.data.clientId } : {}),
       };
-      // Filter recipients at broadcast time so a socket that joined with a stale validation
-      // result (or was revoked after joining) does not receive the message (F01).
-      // Two layers share one boundary here: the batch DB snapshot below filters sessions
-      // revoked before the read, and the in-process revocation registry — marked synchronously
-      // before the revoking write commits — is consulted in the same synchronous emit loop,
-      // so a revocation decided after the snapshot was taken is still honored (F01).
-      const targets = await io
-        .in(`conversation:${membership.roomId}`)
-        .fetchSockets();
-      const now = Date.now();
-      const candidates = targets.filter(
-        (target) => target.data.validated && now < target.data.expiresAt,
-      );
-      const sessionIds = candidates.map((target) => target.data.sessionId);
-      const sessions = await prisma.session.findMany({
-        where: { id: { in: sessionIds } },
-        select: { id: true, revokedAt: true, expiresAt: true },
-      });
-      const validSessions = new Map(
-        sessions
-          .filter(
-            (session) => !session.revokedAt && session.expiresAt > new Date(),
-          )
-          .map((session) => [session.id, session]),
-      );
-      for (const target of candidates) {
-        if (
-          !validSessions.has(target.data.sessionId) ||
-          isFamilyRevoked(target.data.familyId)
-        ) {
-          target.disconnect(true);
-          continue;
-        }
-        target.emit("message:new", result);
+      try {
+        await broadcast(membership.roomId, result);
+      } catch (error) {
+        // The row is stored, so the sender gets a successful ack. Receivers recover through the
+        // seq gap check, the periodic sync:heads comparison, or the sender's idempotent resend (B1).
+        console.error("message broadcast failed", error);
       }
       ack(result);
     } catch (error) {
@@ -316,6 +341,43 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
           message: "메시지를 전송하지 못했습니다",
         },
       });
+    }
+  }
+
+  async function broadcast(roomId: string, result: ChatMessage): Promise<void> {
+    await options.onBeforeBroadcast?.(result);
+    // Filter recipients at broadcast time so a socket that joined with a stale validation
+    // result (or was revoked after joining) does not receive the message (F01).
+    // Two layers share one boundary here: the batch DB snapshot below filters sessions
+    // revoked before the read, and the in-process revocation registry — marked synchronously
+    // before the revoking write commits — is consulted in the same synchronous emit loop,
+    // so a revocation decided after the snapshot was taken is still honored (F01).
+    const targets = await io.in(`conversation:${roomId}`).fetchSockets();
+    const now = Date.now();
+    const candidates = targets.filter(
+      (target) => target.data.validated && now < target.data.expiresAt,
+    );
+    const sessionIds = candidates.map((target) => target.data.sessionId);
+    const sessions = await prisma.session.findMany({
+      where: { id: { in: sessionIds } },
+      select: { id: true, revokedAt: true, expiresAt: true },
+    });
+    const validSessions = new Map(
+      sessions
+        .filter(
+          (session) => !session.revokedAt && session.expiresAt > new Date(),
+        )
+        .map((session) => [session.id, session]),
+    );
+    for (const target of candidates) {
+      if (
+        !validSessions.has(target.data.sessionId) ||
+        isFamilyRevoked(target.data.familyId)
+      ) {
+        target.disconnect(true);
+        continue;
+      }
+      target.emit("message:new", result);
     }
   }
   return io;

@@ -37,6 +37,7 @@ vi.mock("../socket", () => ({
   getSocket: () => null,
   onNewMessage: () => () => {},
   onSocketConnect: () => () => {},
+  onRoomHeads: () => () => {},
 }));
 
 const rooms = [
