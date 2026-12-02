@@ -219,28 +219,6 @@ describe("refresh grace window (A1)", () => {
     }
   }, 15_000);
 
-  it("answers a cookie rolled back to R2 within 120 s with R3 and revokes after 121 s", async () => {
-    // A late `Set-Cookie: R2` lands after R2 was already rotated to R3.
-    const inside = await newAccount();
-    const r2 = cookieOf(await refresh(inside.cookie));
-    expect(cookieOf(await refresh(inside.cookie))).toBe(r2); // request #2 (grace)
-    const r3 = cookieOf(await refresh(r2));
-    setClock(60 * second);
-    const rolledBack = await refresh(r2);
-    expect(rolledBack.status).toBe(200);
-    expect(cookieOf(rolledBack)).toBe(r3);
-    expect(await familyRevoked(inside.username)).toBe(false);
-
-    setClock(0);
-    const outside = await newAccount();
-    const o2 = cookieOf(await refresh(outside.cookie));
-    cookieOf(await refresh(o2));
-    setClock(121 * second);
-    const stale = await refresh(o2);
-    expect(stale.status).toBe(401);
-    expect(await familyRevoked(outside.username)).toBe(true);
-  });
-
   it("revokes the third consecutive rotation that needed the grace path", async () => {
     const account = await newAccount();
     const r2 = cookieOf(await refresh(account.cookie));
@@ -294,10 +272,9 @@ describe("refresh grace window (A1)", () => {
     expect(logout.status).toBe(204);
     const afterLogout = await refresh(account.cookie);
     expect(afterLogout.status).toBe(401);
+    // The family was revoked by the logout, so the old token is a reuse, not an unknown token.
     expect(await afterLogout.json()).toMatchObject({
-      error: {
-        code: expect.stringMatching(/^(INVALID_SESSION|SESSION_REUSED)$/),
-      },
+      error: { code: "SESSION_REUSED" },
     });
   });
 

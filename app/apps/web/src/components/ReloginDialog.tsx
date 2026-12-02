@@ -17,12 +17,13 @@ export function ReloginDialog({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  useEffect(() => {
+  function show(): void {
     const element = dialog.current;
     if (!element || element.open) return;
     if (typeof element.showModal === "function") element.showModal();
     else element.setAttribute("open", "");
-  }, []);
+  }
+  useEffect(show, []);
 
   async function submit(formData: FormData): Promise<void> {
     setPending(true);
@@ -46,8 +47,11 @@ export function ReloginDialog({
       className="relogin-dialog"
       aria-labelledby="relogin-title"
       aria-describedby="relogin-description"
-      // Escape must not dismiss it: the session is gone until the user signs in or out.
+      // Escape must not dismiss it: the session is gone until the user signs in or out. Some
+      // browsers close a modal dialog without a `cancel` event, so a close is undone as well;
+      // signing in or out unmounts the component instead of closing the dialog.
       onCancel={(event) => event.preventDefault()}
+      onClose={show}
     >
       <h2 id="relogin-title">다시 로그인해 주세요</h2>
       <p id="relogin-description">

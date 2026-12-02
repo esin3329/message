@@ -175,6 +175,20 @@ export type RefreshResult =
     } & IssuedAccessToken)
   | { status: "invalid"; revokedFamilyId: string | null }
   | { status: "reused"; revokedFamilyId: string };
+// What the transaction decides. The access token is signed only after it has committed: the
+// better-sqlite3 adapter serializes transaction starts but runs queries issued outside a
+// transaction on the same connection at once, so every real asynchronous wait inside the
+// transaction (WebCrypto signing) would let unrelated writes join it and be rolled back with it.
+type Rotation =
+  | {
+      status: "ok";
+      refreshToken: string;
+      familyId: string;
+      grace: boolean;
+      userId: string;
+      tokenSessionId: string;
+    }
+  | Exclude<RefreshResult, { status: "ok" }>;
 export async function rotateSession(
   refreshToken: string,
 ): Promise<RefreshResult> {
@@ -189,115 +203,118 @@ export async function rotateSession(
     const owner = markFamilyRevoked(familyId);
     markedFamilies.push({ familyId, owner });
   };
+  let rotation: Rotation;
   try {
-    const result = await prisma.$transaction(
-      async (tx): Promise<RefreshResult> => {
-        const now = new Date();
-        const revokeFamily = async (
-          familyId: string,
-          status: "invalid" | "reused",
-        ): Promise<RefreshResult> => {
-          mark(familyId);
-          await tx.session.updateMany({
-            where: { familyId, revokedAt: null },
-            data: { revokedAt: now },
-          });
-          return { status, revokedFamilyId: familyId };
-        };
-        let session = await tx.session.findUnique({ where: { refreshHash } });
-        if (!session) return { status: "invalid", revokedFamilyId: null };
-        const { familyId } = session;
-        // Revocation is decided before any grace logic, so a logged-out or revoked family
-        // can never be revived by the window (A1).
-        if (session.revokedAt) return revokeFamily(familyId, "reused");
-        if (session.expiresAt <= now) return revokeFamily(familyId, "invalid");
-        // The follow-up token is a pure function of the presented token, so the first request
-        // and every grace replay hand out the very same cookie.
-        const followUp = deriveRefreshToken(refreshToken, familyId);
-        if (!session.usedAt) {
-          // Of all concurrent requests with the same token exactly one matches this
-          // conditional update; SQLite serializes the writers, and the losers fall through to
-          // the grace path below on a fresh read.
-          const claimed = await tx.session.updateMany({
-            where: { id: session.id, usedAt: null, revokedAt: null },
-            data: { usedAt: now, replacedById: replacementId },
-          });
-          if (claimed.count === 1) {
-            await tx.session.create({
-              data: {
-                id: replacementId,
-                familyId,
-                userId: session.userId,
-                refreshHash: hashToken(followUp),
-                expiresAt: session.expiresAt,
-              },
-            });
-            return {
-              status: "ok",
-              refreshToken: followUp,
+    rotation = await prisma.$transaction(async (tx): Promise<Rotation> => {
+      const now = new Date();
+      const revokeFamily = async (
+        familyId: string,
+        status: "invalid" | "reused",
+      ): Promise<Rotation> => {
+        mark(familyId);
+        await tx.session.updateMany({
+          where: { familyId, revokedAt: null },
+          data: { revokedAt: now },
+        });
+        return { status, revokedFamilyId: familyId };
+      };
+      let session = await tx.session.findUnique({ where: { refreshHash } });
+      if (!session) return { status: "invalid", revokedFamilyId: null };
+      const { familyId } = session;
+      // Revocation is decided before any grace logic, so a logged-out or revoked family
+      // can never be revived by the window (A1).
+      if (session.revokedAt) return revokeFamily(familyId, "reused");
+      if (session.expiresAt <= now) return revokeFamily(familyId, "invalid");
+      // The follow-up token is a pure function of the presented token, so the first request
+      // and every grace replay hand out the very same cookie.
+      const followUp = deriveRefreshToken(refreshToken, familyId);
+      if (!session.usedAt) {
+        // Of all concurrent requests with the same token exactly one matches this
+        // conditional update; SQLite serializes the writers, and the losers fall through to
+        // the grace path below on a fresh read.
+        const claimed = await tx.session.updateMany({
+          where: { id: session.id, usedAt: null, revokedAt: null },
+          data: { usedAt: now, replacedById: replacementId },
+        });
+        if (claimed.count === 1) {
+          await tx.session.create({
+            data: {
+              id: replacementId,
               familyId,
-              grace: false,
-              ...(await issueAccessToken(session.userId, replacementId)),
-            };
-          }
-          const current = await tx.session.findUnique({
-            where: { id: session.id },
+              userId: session.userId,
+              refreshHash: hashToken(followUp),
+              expiresAt: session.expiresAt,
+            },
           });
-          if (!current || current.revokedAt || !current.usedAt)
-            return revokeFamily(familyId, "reused");
-          session = current;
+          return {
+            status: "ok",
+            refreshToken: followUp,
+            familyId,
+            grace: false,
+            userId: session.userId,
+            tokenSessionId: replacementId,
+          };
         }
-        // Grace path: the token was rotated before. It is honoured only shortly after that
-        // rotation, only while its direct successor is unused and alive, and only within the
-        // reuse caps. Anything else is indistinguishable from theft and revokes the family.
-        if (
-          !session.usedAt ||
-          !session.replacedById ||
-          now.getTime() - session.usedAt.getTime() > graceWindowMs
-        )
+        const current = await tx.session.findUnique({
+          where: { id: session.id },
+        });
+        if (!current || current.revokedAt || !current.usedAt)
           return revokeFamily(familyId, "reused");
-        const successor = await tx.session.findUnique({
-          where: { id: session.replacedById },
-        });
-        // graceStreak counts the consecutive earlier rotations of this family that needed the
-        // grace path; using it here makes this rotation one more.
-        const streak = session.graceStreak + 1;
-        if (
-          !successor ||
-          successor.revokedAt ||
-          successor.usedAt ||
-          successor.refreshHash !== hashToken(followUp) ||
-          streak >= maxGraceStreak
-        )
-          return revokeFamily(familyId, "reused");
-        const counted = await tx.session.updateMany({
-          where: { id: session.id, graceUses: { lt: maxGraceUsesPerToken } },
-          data: { graceUses: { increment: 1 } },
-        });
-        if (counted.count !== 1) return revokeFamily(familyId, "reused");
-        await tx.session.update({
-          where: { id: successor.id },
-          data: { graceStreak: streak },
-        });
-        return {
-          status: "ok",
-          refreshToken: followUp,
-          familyId,
-          grace: true,
-          ...(await issueAccessToken(session.userId, successor.id)),
-        };
-      },
-    );
+        session = current;
+      }
+      // Grace path: the token was rotated before. It is honoured only shortly after that
+      // rotation, only while its direct successor is unused and alive, and only within the
+      // reuse caps. Anything else is indistinguishable from theft and revokes the family.
+      if (
+        !session.usedAt ||
+        !session.replacedById ||
+        now.getTime() - session.usedAt.getTime() > graceWindowMs
+      )
+        return revokeFamily(familyId, "reused");
+      const successor = await tx.session.findUnique({
+        where: { id: session.replacedById },
+      });
+      // graceStreak counts the consecutive earlier rotations of this family that needed the
+      // grace path; using it here makes this rotation one more.
+      const streak = session.graceStreak + 1;
+      if (
+        !successor ||
+        successor.revokedAt ||
+        successor.usedAt ||
+        successor.refreshHash !== hashToken(followUp) ||
+        streak >= maxGraceStreak
+      )
+        return revokeFamily(familyId, "reused");
+      const counted = await tx.session.updateMany({
+        where: { id: session.id, graceUses: { lt: maxGraceUsesPerToken } },
+        data: { graceUses: { increment: 1 } },
+      });
+      if (counted.count !== 1) return revokeFamily(familyId, "reused");
+      await tx.session.update({
+        where: { id: successor.id },
+        data: { graceStreak: streak },
+      });
+      return {
+        status: "ok",
+        refreshToken: followUp,
+        familyId,
+        grace: true,
+        userId: session.userId,
+        tokenSessionId: successor.id,
+      };
+    });
     // The transaction committed: convert every mark of this attempt into a constant
     // committed record so later revocations of the same family add no state (N09).
     for (const { familyId, owner } of markedFamilies)
       commitFamilyRevoked(familyId, owner);
-    return result;
   } catch (error) {
     for (const { familyId, owner } of markedFamilies)
       unmarkFamilyRevoked(familyId, owner);
     throw error;
   }
+  if (rotation.status !== "ok") return rotation;
+  const { userId, tokenSessionId, ...answer } = rotation;
+  return { ...answer, ...(await issueAccessToken(userId, tokenSessionId)) };
 }
 
 export async function revokeRefreshToken(
