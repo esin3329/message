@@ -1,4 +1,4 @@
-import { expect, test } from "../support/fixtures.js";
+import { expect, newSession, test, type Session } from "../support/fixtures.js";
 import {
   backToRoomList,
   createRoom,
@@ -9,19 +9,32 @@ import {
 } from "../support/pages.js";
 import { uniqueName } from "../support/rest.js";
 
-// C3/C4: the room screen manages the room, and the room list shows what was not read.
-test("소유자가 방 이름을 바꾸면 실시간으로 반영되고, 나가기·삭제는 목록에서 방을 치운다", async ({
-  openSession,
-  accounts,
-}) => {
+// C3/C4: the room screen manages the room, and the room list shows what was not read. Alice
+// and bob log in once for the whole file (D1 allows five logins per minute per account); every
+// test uses rooms of its own.
+test.describe.configure({ mode: "serial" });
+
+let alice: Session;
+let bob: Session;
+
+test.beforeAll(async ({ browser, accounts }) => {
+  alice = await newSession(browser);
+  bob = await newSession(browser);
+  await signIn(alice.page, accounts.alice);
+  await signIn(bob.page, accounts.bob);
+});
+
+test.afterAll(async () => {
+  await alice?.context.close();
+  await bob?.context.close();
+});
+
+test("소유자가 방 이름을 바꾸면 실시간으로 반영되고, 나가기·삭제는 목록에서 방을 치운다", async () => {
   const roomName = uniqueName("e2e-managed");
   const renamed = uniqueName("e2e-renamed");
-  const alice = await openSession();
-  const bob = await openSession();
 
-  await signIn(alice.page, accounts.alice);
+  await alice.page.goto("/rooms");
   await createRoom(alice.page, roomName);
-  await signIn(bob.page, accounts.bob);
   await bob.page.goto("/rooms");
   await bob.page
     .locator(".room-row")
@@ -57,19 +70,13 @@ test("소유자가 방 이름을 바꾸면 실시간으로 반영되고, 나가�
   await expect(bob.page.getByText(renamed, { exact: true })).toHaveCount(0);
 });
 
-test("읽지 않은 방은 내 방에 배지로 표시되고, 방에서 바닥까지 읽으면 배지가 사라진다", async ({
-  openSession,
-  accounts,
-}) => {
+test("읽지 않은 방은 내 방에 배지로 표시되고, 방에서 바닥까지 읽으면 배지가 사라진다", async () => {
   const roomName = uniqueName("e2e-unread");
   const greeting = uniqueName("unread-hello");
   const text = uniqueName("unread-ping");
-  const alice = await openSession();
-  const bob = await openSession();
 
-  await signIn(alice.page, accounts.alice);
+  await alice.page.goto("/rooms");
   await createRoom(alice.page, roomName);
-  await signIn(bob.page, accounts.bob);
   await bob.page.goto("/rooms");
   await bob.page
     .locator(".room-row")
