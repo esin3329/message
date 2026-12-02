@@ -6,7 +6,12 @@ import {
   useState,
   type ReactElement,
 } from "react";
-import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  hashKey,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { api } from "../api";
@@ -29,7 +34,12 @@ import {
   subscribeSendConfirmed,
   useSendQueue,
 } from "../sendQueue";
-import type { ChatMessage, MessagePage, MessageSlice, RoomDetail } from "../types";
+import type {
+  ChatMessage,
+  MessagePage,
+  MessageSlice,
+  RoomDetail,
+} from "../types";
 
 // A message list entry: a stored row, the sender's own row that is still being delivered, or a
 // non-message marker (the B2 history boundary and the C4 unread divider).
@@ -75,9 +85,11 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   // B1/B2: seq bookkeeping for this room. A live message that skips ahead, a sync:heads answer
   // that is ahead of us, or a reconnect all end in an afterSeq read whose rows are handed to the
   // same merge path as live messages, so the list shows each message exactly once.
-  const fetchSlice = async (
-    query: { afterSeq?: string; beforeSeq?: string; limit?: string },
-  ): Promise<MessageSlice> => {
+  const fetchSlice = async (query: {
+    afterSeq?: string;
+    beforeSeq?: string;
+    limit?: string;
+  }): Promise<MessageSlice> => {
     const response = await api.api.rooms[":id"].messages.$get({
       param: { id: roomId },
       query,
@@ -108,16 +120,12 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   // C1: the room screen reads one room, not the whole list.
   const roomQuery = useQuery({
     queryKey: ["room", roomId],
-    queryFn: async (): Promise<RoomDetail> => {
+    queryFn: async (): Promise<RoomDetail | null> => {
       const response = await api.api.rooms[":id"].$get({
         param: { id: roomId },
       });
-      if (!response.ok)
-        throw new Error(
-          response.status === 404
-            ? "대화방을 찾을 수 없습니다"
-            : "대화방을 불러오지 못했습니다",
-        );
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error("대화방을 불러오지 못했습니다");
       return response.json();
     },
   });
@@ -125,9 +133,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const member = Boolean(room?.isMember);
   // C4: seed this visit's read position once, from the room detail.
   useEffect(() => {
-    if (!room || entryReadSet.current) return;
+    if (!room?.isMember || entryReadSet.current) return;
     entryReadSet.current = true;
-    const start = room.lastRead ? room.lastRead.seq : 0;
+    const start = room.lastReadSeq ?? 0;
     setEntryReadSeq(start);
     setReadSeq(start);
   }, [room]);
@@ -223,24 +231,35 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const marked = [...listed];
     if (boundary) {
       const index = marked.findIndex(
-        (row) =>
-          row.kind === "message" && row.message.seq >= boundary.belowSeq,
+        (row) => row.kind === "message" && row.message.seq >= boundary.belowSeq,
       );
       if (index >= 0)
-        marked.splice(index, 0, { key: `boundary:${boundary.belowSeq}`, kind: "boundary" });
+        marked.splice(index, 0, {
+          key: `boundary:${boundary.belowSeq}`,
+          kind: "boundary",
+        });
     }
-    if (
-      entryReadSeq >= 1 &&
-      readSeq !== null &&
-      readSeq <= entryReadSeq
-    ) {
+    if (readSeq !== null && readSeq <= entryReadSeq) {
       const index = marked.findIndex(
-        (row) => row.kind === "message" && row.message.seq > entryReadSeq,
+        (row) =>
+          row.kind === "message" &&
+          row.message.seq > entryReadSeq &&
+          row.message.senderId !== userId,
       );
-      if (index >= 0) marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
+      if (index >= 0)
+        marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
     return marked;
-  }, [messages, queue.items, roomId, userId, username, boundary, readSeq, entryReadSeq]);
+  }, [
+    messages,
+    queue.items,
+    roomId,
+    userId,
+    username,
+    boundary,
+    readSeq,
+    entryReadSeq,
+  ]);
   const hasMore = Boolean(messagesQuery.hasNextPage);
   const fetchOlderPage = messagesQuery.fetchNextPage;
 
@@ -392,14 +411,15 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         });
         const offDeleted = onRoomDeleted((update) => {
           if (update.roomId !== roomId) return;
+          queryClient.setQueryData(["room", roomId], null);
           void queryClient.invalidateQueries({ queryKey: ["rooms"] });
           navigate("/rooms");
         });
         const offMembers = onMemberChanged((change) => {
           if (change.roomId !== roomId) return;
-          queryClient.setQueryData<RoomDetail>(["room", roomId], (current) =>
-            current ? { ...current, memberCount: change.memberCount } : current,
-          );
+          // A former owner's departure can also change the caller's role.
+          void queryClient.invalidateQueries({ queryKey: ["room", roomId] });
+          void queryClient.invalidateQueries({ queryKey: ["rooms"] });
         });
         cleanup = () => {
           offMessages();
@@ -415,13 +435,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       active = false;
       cleanup();
     };
-  }, [
-    roomId,
-    updateMessages,
-    queryClient,
-    navigate,
-    seqSync,
-  ]);
+  }, [roomId, updateMessages, queryClient, navigate, seqSync]);
 
   useEffect(() => {
     seqSync.setDeliver(updateMessages);
@@ -486,6 +500,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       );
       return;
     }
+    queryClient.setQueryData(["room", roomId], await response.json());
     setRenaming(false);
     setActionError("");
     await queryClient.invalidateQueries({ queryKey: ["rooms"] });
@@ -584,8 +599,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const onVisibility = (): void =>
       setDocumentVisible(document.visibilityState === "visible");
     document.addEventListener("visibilitychange", onVisibility);
-    return () =>
-      document.removeEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
   const lastMarkedSeq = useRef(0);
   useEffect(() => {
@@ -596,37 +610,58 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const timer = window.setTimeout(() => {
       if (lastMarkedSeq.current >= seq) return;
       lastMarkedSeq.current = seq;
-      setReadSeq((current) => Math.max(current ?? 0, seq));
       void api.api.rooms[":id"].read
         .$put({ param: { id: roomId }, json: { messageId: id } })
-        .then((response) => {
-          if (response.ok) return;
-          // The position did not stick; let a later row retry the mark.
-          if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+        .then(async (response) => {
+          if (!response.ok) {
+            if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+            return;
+          }
+          const mark = await response.json();
+          setReadSeq((current) =>
+            Math.max(current ?? 0, mark.lastReadSeq ?? seq),
+          );
+          queryClient.setQueryData<RoomDetail | null>(
+            ["room", roomId],
+            (current) =>
+              current && (current.lastReadSeq ?? 0) < (mark.lastReadSeq ?? 0)
+                ? { ...current, ...mark }
+                : current,
+          );
+          await queryClient.invalidateQueries({ queryKey: ["rooms"] });
         })
         .catch(() => {
           if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
         });
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [member, readSeq, atBottom, documentVisible, messages, roomId]);
+  }, [
+    member,
+    readSeq,
+    atBottom,
+    documentVisible,
+    messages,
+    roomId,
+    queryClient,
+  ]);
 
+  const roomError = roomQuery.error?.message ?? "대화방을 찾을 수 없습니다";
   useDocumentTitle(
     roomQuery.isPending
       ? "불러오는 중"
-      : room && user
+      : room && user && !roomQuery.isError
         ? room.name
-        : "대화방을 찾을 수 없습니다",
+        : roomError,
   );
   const headingRef = useFocusOnMount<HTMLHeadingElement>(!roomQuery.isPending);
 
   if (roomQuery.isPending)
     return <main className="loading-screen">대화방 불러오는 중…</main>;
-  if (!room || !user)
+  if (roomQuery.isError || !room || !user)
     return (
       <main className="loading-screen">
         <h1 ref={headingRef} tabIndex={-1}>
-          대화방을 찾을 수 없습니다.
+          {roomError}.
         </h1>
         <Link to="/rooms">목록으로</Link>
       </main>
@@ -771,7 +806,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
                 }}
                 itemContent={(_index, row) =>
                   row.kind === "boundary" ? (
-                    <BoundaryMarker onLoad={() => void seqSync.loadBoundaryChunk()} />
+                    <BoundaryMarker
+                      onLoad={() => void seqSync.loadBoundaryChunk()}
+                    />
                   ) : row.kind === "unread" ? (
                     <div className="unread-divider" role="separator">
                       여기부터 안 읽음

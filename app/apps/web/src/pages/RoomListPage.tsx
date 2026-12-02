@@ -1,8 +1,4 @@
-import {
-  useState,
-  type FormEvent,
-  type ReactElement,
-} from "react";
+import { useState, type FormEvent, type ReactElement } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api";
@@ -15,13 +11,13 @@ import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { rateLimitMessage } from "../rateLimitMessage";
 import type { RoomPage } from "../types";
 
-// C2: one keyset page of rooms. Both sections share the shape; "mine" adds unread and preview.
+// C2: one keyset page of rooms. The server applies the membership filter before pagination.
 async function fetchRooms(
-  query: Record<string, string>,
+  query: { scope: "mine" | "discover"; q?: string },
   cursor: string | undefined,
 ): Promise<RoomPage> {
   const response = await api.api.rooms.$get({
-    query: cursor ? { ...query, cursor } : query,
+    query: { ...query, ...(cursor ? { cursor } : {}) },
   });
   if (!response.ok) throw new Error("대화방 목록을 불러오지 못했습니다");
   const page = await response.json();
@@ -42,19 +38,17 @@ export default function RoomListPage(): ReactElement {
   const mineQuery = useInfiniteQuery({
     queryKey: ["rooms", "mine"],
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
-      fetchRooms({ mine: "true", sort: "active", limit: "30" }, pageParam),
+    queryFn: ({ pageParam }) => fetchRooms({ scope: "mine" }, pageParam),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
   const browseQuery = useInfiniteQuery({
-    queryKey: ["rooms", "browse", browseSearch],
+    queryKey: ["rooms", "discover", browseSearch.trim()],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) =>
       fetchRooms(
         {
-          sort: "active",
-          limit: "30",
-          ...(browseSearch ? { q: browseSearch } : {}),
+          scope: "discover",
+          ...(browseSearch.trim() ? { q: browseSearch.trim() } : {}),
         },
         pageParam,
       ),
@@ -93,7 +87,10 @@ export default function RoomListPage(): ReactElement {
       setError("대화방에 참여하지 못했습니다");
       return;
     }
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["rooms"] }),
+      queryClient.invalidateQueries({ queryKey: ["room", roomId] }),
+    ]);
     navigate(`/rooms/${roomId}`);
   }
 
@@ -226,6 +223,7 @@ export default function RoomListPage(): ReactElement {
           <input
             id="browse-search"
             placeholder="방 이름으로 검색"
+            maxLength={80}
             value={browseSearch}
             onChange={(event) => setBrowseSearch(event.target.value)}
           />
@@ -244,20 +242,14 @@ export default function RoomListPage(): ReactElement {
             {browseRooms.map((room) => (
               <div className="room-row" key={room.id}>
                 <RoomListItem room={room} mine={false} />
-                {room.isMember ? (
-                  <Link className="join-link" to={`/rooms/${room.id}`}>
-                    열기
-                  </Link>
-                ) : (
-                  <button
-                    className="join-link"
-                    onClick={() => {
-                      void joinRoom(room.id);
-                    }}
-                  >
-                    참여하기
-                  </button>
-                )}
+                <button
+                  className="join-link"
+                  onClick={() => {
+                    void joinRoom(room.id);
+                  }}
+                >
+                  참여하기
+                </button>
               </div>
             ))}
             {browseQuery.hasNextPage && (
