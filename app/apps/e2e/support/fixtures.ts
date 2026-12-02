@@ -5,10 +5,14 @@ import {
   type Page,
 } from "@playwright/test";
 import { readAccounts, type Account, type Accounts } from "./env.js";
-import { trackRealtime } from "./pages.js";
+import { trackRealtime, type SocketControl } from "./socket.js";
 import { loginApi, type ApiClient } from "./rest.js";
 
-export type Session = { context: BrowserContext; page: Page };
+export type Session = {
+  context: BrowserContext;
+  page: Page;
+  socket: SocketControl;
+};
 
 type Fixtures = {
   /** Opens an isolated browser context (own cookies/storage) with one tracked page. */
@@ -18,11 +22,11 @@ type Fixtures = {
 };
 type WorkerFixtures = { accounts: Accounts };
 
-async function newSession(browser: Browser): Promise<Session> {
+export async function newSession(browser: Browser): Promise<Session> {
   const context = await browser.newContext();
   const page = await context.newPage();
-  trackRealtime(page);
-  return { context, page };
+  const socket = await trackRealtime(page);
+  return { context, page, socket };
 }
 
 export const test = base.extend<Fixtures, WorkerFixtures>({

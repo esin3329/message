@@ -1,4 +1,4 @@
-import { publishAccounts } from "./env.js";
+import { accountNames, publishRun, type Accounts } from "./env.js";
 import { registerAccount } from "./rest.js";
 import { startStack } from "./stack.js";
 
@@ -7,10 +7,11 @@ import { startStack } from "./stack.js";
 export default async function globalSetup(): Promise<() => Promise<void>> {
   const stack = await startStack();
   try {
-    publishAccounts({
-      alice: await registerAccount("e2e-alice"),
-      bob: await registerAccount("e2e-bob"),
-    });
+    // Sequential on purpose: five sign-ups is exactly the D1 limit per IP and hour.
+    const accounts: Partial<Accounts> = {};
+    for (const name of accountNames)
+      accounts[name] = await registerAccount(`e2e-${name}`);
+    publishRun(accounts as Accounts, stack.databaseFile);
   } catch (error) {
     await stack.stop();
     throw error;
