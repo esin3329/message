@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db.js";
 import { env } from "./env.js";
@@ -8,6 +8,13 @@ export const issuer = env.JWT_ISSUER;
 export const audience = env.JWT_AUDIENCE;
 export const accessLifetimeSeconds = 15 * 60;
 export const refreshLifetimeMs = 7 * 24 * 60 * 60 * 1000;
+// A1 grace window: an already-rotated refresh token may be presented again this long after
+// its rotation committed, while its successor is still unused.
+export const graceWindowMs = 120_000;
+// Caps that stop the window from becoming a standing replay allowance: reuses of one token,
+// and consecutive rotations of one family that needed the grace path.
+export const maxGraceUsesPerToken = 5;
+export const maxGraceStreak = 3;
 
 // In-process registry of session families revoked by this process (F01). A family is marked
 // synchronously at the moment revocation is decided — BEFORE the async DB write that records
@@ -89,18 +96,24 @@ export function isFamilyRevoked(familyId: string): boolean {
 }
 
 export type AccessClaims = { userId: string; sessionId: string };
+// `expiresAt` is the exact expiry of the signed token (whole seconds), so clients schedule
+// their refresh from it instead of guessing a fixed delay (A2).
+export type IssuedAccessToken = { accessToken: string; expiresAt: string };
 export async function issueAccessToken(
   userId: string,
   sessionId: string,
-): Promise<string> {
-  return new SignJWT({ sid: sessionId })
+): Promise<IssuedAccessToken> {
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const expiresAt = issuedAt + accessLifetimeSeconds;
+  const accessToken = await new SignJWT({ sid: sessionId })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(userId)
     .setIssuer(issuer)
     .setAudience(audience)
-    .setIssuedAt()
-    .setExpirationTime(`${accessLifetimeSeconds}s`)
+    .setIssuedAt(issuedAt)
+    .setExpirationTime(expiresAt)
     .sign(key);
+  return { accessToken, expiresAt: new Date(expiresAt * 1000).toISOString() };
 }
 
 export async function verifyAccessToken(token: string): Promise<AccessClaims> {
@@ -121,9 +134,18 @@ export async function verifyAccessToken(token: string): Promise<AccessClaims> {
 
 const hashToken = (token: string): string =>
   createHash("sha256").update(token).digest("hex");
+// The follow-up token is derived from the presented one instead of being random, so a grace
+// request that arrives with the old token can recompute exactly the same follow-up without the
+// server storing it (A1). ":" cannot occur in base64url, so the concatenation is unambiguous.
+function deriveRefreshToken(refreshToken: string, familyId: string): string {
+  return createHmac("sha256", env.REFRESH_DERIVE_KEY)
+    .update(`${refreshToken}:${familyId}`)
+    .digest("base64url");
+}
+
 export async function createSession(
   userId: string,
-): Promise<{ sessionId: string; refreshToken: string; accessToken: string }> {
+): Promise<{ sessionId: string; refreshToken: string } & IssuedAccessToken> {
   const sessionId = randomBytes(24).toString("base64url");
   const refreshToken = randomBytes(48).toString("base64url");
   await prisma.session.create({
@@ -138,19 +160,25 @@ export async function createSession(
   return {
     sessionId,
     refreshToken,
-    accessToken: await issueAccessToken(userId, sessionId),
+    ...(await issueAccessToken(userId, sessionId)),
   };
 }
 
 export type RefreshResult =
-  | { status: "ok"; refreshToken: string; accessToken: string }
+  | ({
+      status: "ok";
+      refreshToken: string;
+      familyId: string;
+      // True when the presented token had already been rotated and the answer was replayed
+      // from the grace window instead of coming from a fresh rotation.
+      grace: boolean;
+    } & IssuedAccessToken)
   | { status: "invalid"; revokedFamilyId: string | null }
   | { status: "reused"; revokedFamilyId: string };
 export async function rotateSession(
   refreshToken: string,
 ): Promise<RefreshResult> {
   const refreshHash = hashToken(refreshToken);
-  const replacement = randomBytes(48).toString("base64url");
   const replacementId = randomBytes(24).toString("base64url");
   // Families marked during this attempt, with the owner token of each mark, so a failed
   // transaction rolls back only marks it still owns (F01 unmark-ownership race).
@@ -164,51 +192,99 @@ export async function rotateSession(
   try {
     const result = await prisma.$transaction(
       async (tx): Promise<RefreshResult> => {
-        const session = await tx.session.findUnique({ where: { refreshHash } });
-        if (!session) return { status: "invalid", revokedFamilyId: null };
         const now = new Date();
-        if (session.usedAt || session.revokedAt) {
-          mark(session.familyId);
-          if (!session.revokedAt)
-            await tx.session.updateMany({
-              where: { familyId: session.familyId, revokedAt: null },
-              data: { revokedAt: now },
+        const revokeFamily = async (
+          familyId: string,
+          status: "invalid" | "reused",
+        ): Promise<RefreshResult> => {
+          mark(familyId);
+          await tx.session.updateMany({
+            where: { familyId, revokedAt: null },
+            data: { revokedAt: now },
+          });
+          return { status, revokedFamilyId: familyId };
+        };
+        let session = await tx.session.findUnique({ where: { refreshHash } });
+        if (!session) return { status: "invalid", revokedFamilyId: null };
+        const { familyId } = session;
+        // Revocation is decided before any grace logic, so a logged-out or revoked family
+        // can never be revived by the window (A1).
+        if (session.revokedAt) return revokeFamily(familyId, "reused");
+        if (session.expiresAt <= now) return revokeFamily(familyId, "invalid");
+        // The follow-up token is a pure function of the presented token, so the first request
+        // and every grace replay hand out the very same cookie.
+        const followUp = deriveRefreshToken(refreshToken, familyId);
+        if (!session.usedAt) {
+          // Of all concurrent requests with the same token exactly one matches this
+          // conditional update; SQLite serializes the writers, and the losers fall through to
+          // the grace path below on a fresh read.
+          const claimed = await tx.session.updateMany({
+            where: { id: session.id, usedAt: null, revokedAt: null },
+            data: { usedAt: now, replacedById: replacementId },
+          });
+          if (claimed.count === 1) {
+            await tx.session.create({
+              data: {
+                id: replacementId,
+                familyId,
+                userId: session.userId,
+                refreshHash: hashToken(followUp),
+                expiresAt: session.expiresAt,
+              },
             });
-          return { status: "reused", revokedFamilyId: session.familyId };
-        }
-        if (session.expiresAt <= now) {
-          mark(session.familyId);
-          await tx.session.updateMany({
-            where: { familyId: session.familyId, revokedAt: null },
-            data: { revokedAt: now },
+            return {
+              status: "ok",
+              refreshToken: followUp,
+              familyId,
+              grace: false,
+              ...(await issueAccessToken(session.userId, replacementId)),
+            };
+          }
+          const current = await tx.session.findUnique({
+            where: { id: session.id },
           });
-          return { status: "invalid", revokedFamilyId: session.familyId };
+          if (!current || current.revokedAt || !current.usedAt)
+            return revokeFamily(familyId, "reused");
+          session = current;
         }
-        const claimed = await tx.session.updateMany({
-          where: { id: session.id, usedAt: null, revokedAt: null },
-          data: { usedAt: now },
+        // Grace path: the token was rotated before. It is honoured only shortly after that
+        // rotation, only while its direct successor is unused and alive, and only within the
+        // reuse caps. Anything else is indistinguishable from theft and revokes the family.
+        if (
+          !session.usedAt ||
+          !session.replacedById ||
+          now.getTime() - session.usedAt.getTime() > graceWindowMs
+        )
+          return revokeFamily(familyId, "reused");
+        const successor = await tx.session.findUnique({
+          where: { id: session.replacedById },
         });
-        if (claimed.count !== 1) {
-          mark(session.familyId);
-          await tx.session.updateMany({
-            where: { familyId: session.familyId, revokedAt: null },
-            data: { revokedAt: now },
-          });
-          return { status: "reused", revokedFamilyId: session.familyId };
-        }
-        await tx.session.create({
-          data: {
-            id: replacementId,
-            familyId: session.familyId,
-            userId: session.userId,
-            refreshHash: hashToken(replacement),
-            expiresAt: session.expiresAt,
-          },
+        // graceStreak counts the consecutive earlier rotations of this family that needed the
+        // grace path; using it here makes this rotation one more.
+        const streak = session.graceStreak + 1;
+        if (
+          !successor ||
+          successor.revokedAt ||
+          successor.usedAt ||
+          successor.refreshHash !== hashToken(followUp) ||
+          streak >= maxGraceStreak
+        )
+          return revokeFamily(familyId, "reused");
+        const counted = await tx.session.updateMany({
+          where: { id: session.id, graceUses: { lt: maxGraceUsesPerToken } },
+          data: { graceUses: { increment: 1 } },
+        });
+        if (counted.count !== 1) return revokeFamily(familyId, "reused");
+        await tx.session.update({
+          where: { id: successor.id },
+          data: { graceStreak: streak },
         });
         return {
           status: "ok",
-          refreshToken: replacement,
-          accessToken: await issueAccessToken(session.userId, replacementId),
+          refreshToken: followUp,
+          familyId,
+          grace: true,
+          ...(await issueAccessToken(session.userId, successor.id)),
         };
       },
     );

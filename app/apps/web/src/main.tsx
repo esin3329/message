@@ -16,9 +16,15 @@ const queryClient = new QueryClient({
 });
 
 function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { user, ready } = useAuth();
+  const { user, ready, endedReason } = useAuth();
   if (!ready) return <LoadingScreen message="대화를 준비하고 있어요…" />;
-  return user ? children : <Navigate to="/login" replace />;
+  if (user) return children;
+  return (
+    <Navigate
+      to={endedReason ? `/login?reason=${endedReason}` : "/login"}
+      replace
+    />
+  );
 }
 
 function LoginRoute() {

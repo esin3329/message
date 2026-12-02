@@ -1,5 +1,5 @@
 import { useActionState, useState, type ReactElement } from "react";
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { useAuth } from "../hooks/AuthContext";
 import { PasswordInput, ThemeToggle } from "../components/Inputs";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
@@ -14,6 +14,7 @@ export default function LoginPage(): ReactElement {
   const navigate = useNavigate();
   useDocumentTitle("로그인");
   const headingRef = useFocusOnMount<HTMLHeadingElement>();
+  const expired = useSearchParams()[0].get("reason") === "expired";
   const [state, action, pending] = useActionState(
     async (_previous: FormState, formData: FormData): Promise<FormState> => {
       const username = String(formData.get("username") ?? "");
@@ -66,6 +67,11 @@ export default function LoginPage(): ReactElement {
               : "계정을 만들고 대화방에 참여해 보세요."}
           </p>
         </div>
+        {expired && (
+          <p className="form-error" role="status">
+            로그인 세션이 만료되었습니다. 다시 로그인해 주세요.
+          </p>
+        )}
         <div className="auth-tabs" role="tablist" aria-label="인증 방식">
           <button
             type="button"
