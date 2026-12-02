@@ -247,3 +247,15 @@ export async function revokeRefreshToken(
   commitFamilyRevoked(session.familyId, owner);
   return session.familyId;
 }
+
+// Identifies the session family a refresh cookie belongs to (D1 rate-limit key); a rotated or
+// revoked token still resolves, an unknown one yields null.
+export async function findRefreshFamilyId(
+  refreshToken: string,
+): Promise<string | null> {
+  const session = await prisma.session.findUnique({
+    where: { refreshHash: hashToken(refreshToken) },
+    select: { familyId: true },
+  });
+  return session?.familyId ?? null;
+}

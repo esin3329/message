@@ -1,17 +1,55 @@
 import { argon2, randomBytes, timingSafeEqual } from "node:crypto";
 
 const parameters = { memory: 19456, passes: 2, parallelism: 1, tagLength: 32 };
+
+// D1: each derivation holds 19 MiB and one libuv thread-pool slot (default 4). Unbounded
+// concurrency lets a registration/login flood occupy the whole pool and starve every other
+// pool user (fs, crypto, DNS), so derivations wait in a FIFO queue for a few slots.
+export class Semaphore {
+  private inFlight = 0;
+  private readonly queue: (() => void)[] = [];
+
+  constructor(private readonly limit: number) {}
+
+  get active(): number {
+    return this.inFlight;
+  }
+
+  get waiting(): number {
+    return this.queue.length;
+  }
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.inFlight >= this.limit)
+      await new Promise<void>((resolve) => this.queue.push(resolve));
+    else this.inFlight += 1;
+    try {
+      return await task();
+    } finally {
+      // Hand the slot straight to the next waiter so `inFlight` never dips below the real load.
+      const next = this.queue.shift();
+      if (next) next();
+      else this.inFlight -= 1;
+    }
+  }
+}
+
+export const argonGate = new Semaphore(2);
+
 const derive = (password: string, salt: Buffer): Promise<Buffer> =>
-  new Promise((resolve, reject) => {
-    argon2(
-      "argon2id",
-      { ...parameters, message: Buffer.from(password), nonce: salt },
-      (error, result) => {
-        if (error) reject(error);
-        else resolve(result);
-      },
-    );
-  });
+  argonGate.run(
+    () =>
+      new Promise<Buffer>((resolve, reject) => {
+        argon2(
+          "argon2id",
+          { ...parameters, message: Buffer.from(password), nonce: salt },
+          (error, result) => {
+            if (error) reject(error);
+            else resolve(result);
+          },
+        );
+      }),
+  );
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);

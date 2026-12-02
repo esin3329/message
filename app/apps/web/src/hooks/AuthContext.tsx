@@ -12,6 +12,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api, setAccessToken } from "../api";
 import { hasActiveSocket } from "../socketLifecycle";
 import type { User } from "../types";
+import { rateLimitMessage } from "../rateLimitMessage";
 
 export type Credentials = { username: string; password: string };
 type AuthValue = {
@@ -126,6 +127,8 @@ export function AuthProvider({
     generation.current += 1;
     const captured = generation.current;
     const response = await api.api.auth.login.$post({ json: credentials });
+    const limited = rateLimitMessage(response);
+    if (limited) throw new Error(limited);
     if (!response.ok)
       throw new Error(
         response.status === 401
@@ -150,6 +153,8 @@ export function AuthProvider({
     generation.current += 1;
     const captured = generation.current;
     const response = await api.api.auth.register.$post({ json: credentials });
+    const limited = rateLimitMessage(response);
+    if (limited) throw new Error(limited);
     if (!response.ok)
       throw new Error(
         response.status === 409

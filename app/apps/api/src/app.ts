@@ -15,6 +15,8 @@ const routes = new Hono()
       origin: allowedOrigins,
       credentials: true,
       allowHeaders: ["Content-Type", "Authorization"],
+      // Cross-origin clients can only read Retry-After on 429 responses when it is exposed.
+      exposeHeaders: ["Retry-After"],
     }),
   )
   .use("*", apiSecurityHeaders(env))

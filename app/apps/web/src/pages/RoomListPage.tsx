@@ -7,6 +7,7 @@ import { ThemeToggle } from "../components/Inputs";
 import { RoomListItem } from "../components/RoomListItem";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
+import { rateLimitMessage } from "../rateLimitMessage";
 
 export default function RoomListPage(): ReactElement {
   const { user, logout } = useAuth();
@@ -29,7 +30,7 @@ export default function RoomListPage(): ReactElement {
     setError("");
     const response = await api.api.rooms.$post({ json: { name: roomName } });
     if (!response.ok) {
-      setError("대화방을 만들지 못했습니다");
+      setError(rateLimitMessage(response) ?? "대화방을 만들지 못했습니다");
       return;
     }
     const room = await response.json();

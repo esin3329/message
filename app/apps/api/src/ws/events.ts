@@ -7,7 +7,8 @@ export type ChatMessage = {
   sender: { id: string; username: string };
 };
 
-export type Ack<T> = T | { error: { code: string; message: string } };
+export type Ack<T> =
+  T | { error: { code: string; message: string; retryAfterMs?: number } };
 export type ClientToServerEvents = {
   "message:send": (
     payload: { roomId: string; text: string },

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { prisma } from "../lib/db.js";
 import { isFamilyRevoked, verifyAccessToken } from "../lib/session.js";
 import { allowedOrigins } from "../lib/constants.js";
+import { messageSendLimiter } from "../lib/rateLimit.js";
 import type {
   ClientToServerEvents,
   InterServerEvents,
@@ -163,6 +164,19 @@ export function attachSocketServer(server: HttpServer): RealtimeServer {
     ack: unknown,
   ): Promise<void> {
     if (typeof ack !== "function") return;
+    // D1: one token per send for every socket of the user; checked before any work is done.
+    const limit = messageSendLimiter.consume(socket.data.userId);
+    if (!limit.allowed) {
+      ack({
+        error: {
+          code: "RATE_LIMITED",
+          message:
+            "메시지를 너무 빠르게 보내고 있습니다. 잠시 후 다시 시도해 주세요",
+          retryAfterMs: limit.retryAfterMs,
+        },
+      });
+      return;
+    }
     try {
       const parsed = sendSchema.safeParse(payload);
       if (!parsed.success) {
