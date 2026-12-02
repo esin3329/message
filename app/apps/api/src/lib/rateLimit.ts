@@ -290,6 +290,12 @@ export const refreshLimiter = new SlidingWindowLimiter({
   limit: 10,
   windowMs: minute,
 });
+// D4: CSP violation reports per address. A broken policy can make every page view report several
+// violations; this bounds what one address can write to the log.
+export const cspReportLimiter = new SlidingWindowLimiter({
+  limit: 60,
+  windowMs: minute,
+});
 export const loginFailureTracker = new LoginFailureTracker({
   maxFailures: 20,
   windowMs: 15 * minute,

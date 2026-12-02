@@ -5,6 +5,7 @@ import { env } from "./lib/env.js";
 import { apiSecurityHeaders } from "./lib/securityHeaders.js";
 import { errorBody, ApiError } from "./lib/errors.js";
 import auth from "./routes/auth.js";
+import cspReport from "./routes/csp-report.js";
 import { allowedOrigins } from "./lib/constants.js";
 import rooms from "./routes/rooms.js";
 
@@ -20,6 +21,7 @@ const routes = new Hono()
     }),
   )
   .use("*", apiSecurityHeaders(env))
+  .route("/api/csp-report", cspReport)
   .route("/api/auth", auth)
   .route("/api/rooms", rooms)
   .get("/api/health", (c) => c.json({ status: "ok" }));

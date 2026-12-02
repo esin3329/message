@@ -33,10 +33,13 @@ describe("D4: API 보안 응답 헤더", () => {
     expect(response.headers.get("X-Frame-Options")).toBe("DENY");
     // report-only keeps frame-ancestors enforced because browsers ignore it in Report-Only.
     expect(response.headers.get("Content-Security-Policy")).toBe(
-      "frame-ancestors 'none'",
+      "frame-ancestors 'none'; report-uri /api/csp-report; report-to csp-endpoint",
     );
     expect(response.headers.get("Content-Security-Policy-Report-Only")).toBe(
-      "default-src 'none'; base-uri 'none'; form-action 'none'",
+      "default-src 'none'; base-uri 'none'; form-action 'none'; report-uri /api/csp-report; report-to csp-endpoint",
+    );
+    expect(response.headers.get("Reporting-Endpoints")).toBe(
+      'csp-endpoint="/api/csp-report"',
     );
   });
 
@@ -44,7 +47,7 @@ describe("D4: API 보안 응답 헤더", () => {
     const app = await loadApp({ CSP_MODE: "enforce" });
     const response = await app.request("/api/health");
     expect(response.headers.get("Content-Security-Policy")).toBe(
-      "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; report-uri /api/csp-report; report-to csp-endpoint",
     );
     expect(
       response.headers.get("Content-Security-Policy-Report-Only"),
