@@ -5,7 +5,11 @@ import { prisma } from "../lib/db.js";
 import { isFamilyRevoked, verifyAccessToken } from "../lib/session.js";
 import { allowedOrigins } from "../lib/constants.js";
 import { messageSendLimiter } from "../lib/rateLimit.js";
-import { listRoomHeads, saveMessage } from "../services/room.service.js";
+import {
+  ClientIdConflictError,
+  listRoomHeads,
+  saveMessage,
+} from "../services/room.service.js";
 import type {
   ChatMessage,
   ClientToServerEvents,
@@ -317,7 +321,7 @@ export function attachSocketServer(
         ...(parsed.data.clientId ? { clientId: parsed.data.clientId } : {}),
       };
       try {
-        await broadcast(membership.roomId, result);
+        await broadcast(message.roomId, result);
       } catch (error) {
         // The row is stored, so the sender gets a successful ack. Receivers recover through the
         // seq gap check, the periodic sync:heads comparison, or the sender's idempotent resend (B1).
@@ -333,6 +337,16 @@ export function attachSocketServer(
           },
         });
         socket.disconnect(true);
+        return;
+      }
+      if (error instanceof ClientIdConflictError) {
+        ack({
+          error: {
+            code: "CLIENT_ID_CONFLICT",
+            message:
+              "같은 메시지 식별자가 다른 대화방이나 다른 내용으로 이미 사용되었습니다. 새 메시지로 다시 보내 주세요",
+          },
+        });
         return;
       }
       ack({
