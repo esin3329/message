@@ -445,7 +445,10 @@ describe("RoomPage message flow (B1)", () => {
     renderRoom(queryClient);
     expect(await screen.findByText("메시지 6")).toBeTruthy();
     expect(afterSeqReads).toEqual([5]);
-    expect(hub.messagesGet).toHaveBeenCalledOnce();
+    expect(hub.messagesGet).toHaveBeenCalledExactlyOnceWith({
+      param: { id: room.id },
+      query: { afterSeq: "5", limit: "100" },
+    });
     for (const seq of [3, 4, 5, 6]) expect(textCount(`메시지 ${seq}`)).toBe(1);
   });
 

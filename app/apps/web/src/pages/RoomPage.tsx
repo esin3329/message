@@ -143,6 +143,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     queryKey: ["messages", roomId],
     enabled: member,
     // Cached history survives visits and reconnects. B2 reconciles only the new range.
+    staleTime: Infinity,
     refetchOnMount: false,
     refetchOnReconnect: false,
     initialPageParam: undefined as string | undefined,
