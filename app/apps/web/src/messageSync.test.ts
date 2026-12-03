@@ -40,8 +40,17 @@ function fakeServer(initialHead: number, deleted: number[] = []) {
 
 function newSync(server: ReturnType<typeof fakeServer>) {
   const shown = new Map<string, number>();
-  const sync = new RoomSeqSync({ fetchAfter: server.fetchAfter });
-  sync.setDeliver((m) => shown.set(m.id, m.seq));
+  const unexpected = async (): Promise<MessageSlice> => {
+    throw new Error("unexpected reverse read");
+  };
+  const sync = new RoomSeqSync({
+    fetchAfter: server.fetchAfter,
+    fetchNewest: unexpected,
+    fetchBefore: unexpected,
+  });
+  sync.setDeliver((batch) => {
+    for (const m of batch) shown.set(m.id, m.seq);
+  });
   return { sync, shown, seqs: () => [...shown.values()].sort((a, b) => a - b) };
 }
 
@@ -49,15 +58,30 @@ const flush = async (): Promise<void> => {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
 };
 
+async function openSubscription(
+  sync: RoomSeqSync,
+  server: ReturnType<typeof fakeServer>,
+  cachedHead: number,
+): Promise<void> {
+  const head = server.state.head;
+  server.state.head = cachedHead;
+  sync.onSessionReady(cachedHead);
+  await flush();
+  server.state.head = head;
+  server.fetchAfter.mockClear();
+  server.state.reads.length = 0;
+}
+
 describe("RoomSeqSync", () => {
   it("does nothing while live seqs are consecutive", async () => {
     const server = fakeServer(10);
     const { sync } = newSync(server);
     sync.init(10);
-    sync.observe(11);
-    sync.observe(12);
-    sync.observe(12);
-    sync.observe(3);
+    await openSubscription(sync, server, 10);
+    sync.receive(message(11));
+    sync.receive(message(12));
+    sync.receive(message(12));
+    sync.receive(message(3));
     await flush();
     expect(server.fetchAfter).not.toHaveBeenCalled();
   });
@@ -66,7 +90,8 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(13);
     const { sync, seqs } = newSync(server);
     sync.init(10);
-    sync.observe(13);
+    await openSubscription(sync, server, 10);
+    sync.receive(message(13));
     await flush();
     expect(server.state.reads).toEqual([10]);
     expect(seqs()).toEqual([11, 12, 13]);
@@ -76,14 +101,15 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(12);
     const { sync, seqs } = newSync(server);
     sync.init(10);
-    sync.observe(12);
-    sync.observe(11);
+    await openSubscription(sync, server, 10);
+    sync.receive(message(12));
+    sync.receive(message(11));
     await flush();
     expect(seqs()).toEqual([11, 12]);
     // Everything is contiguous now: a later consecutive message needs no read.
     server.state.head = 13;
     server.fetchAfter.mockClear();
-    sync.observe(13);
+    sync.receive(message(13));
     await flush();
     expect(server.fetchAfter).not.toHaveBeenCalled();
   });
@@ -92,6 +118,7 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(12);
     const { sync, seqs } = newSync(server);
     sync.init(10);
+    await openSubscription(sync, server, 10);
     sync.onHead(10);
     await flush();
     expect(server.fetchAfter).not.toHaveBeenCalled();
@@ -108,7 +135,7 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(250);
     const { sync, seqs } = newSync(server);
     sync.init(0);
-    sync.onHead(250);
+    sync.onSessionReady(250);
     await flush();
     expect(server.state.reads).toEqual([0, 100, 200]);
     expect(seqs()).toHaveLength(250);
@@ -118,6 +145,7 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(15, [12, 14, 15]);
     const { sync, seqs } = newSync(server);
     sync.init(10);
+    await openSubscription(sync, server, 10);
     sync.onHead(15);
     await flush();
     expect(seqs()).toEqual([11, 13]);
@@ -132,12 +160,13 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(11);
     const { sync, seqs } = newSync(server);
     sync.init(10);
+    await openSubscription(sync, server, 10);
     // The first read sees head 11; while it runs, 12 is saved (its broadcast fails) and 13 is
     // saved and broadcast, so only 13 arrives live.
     server.fetchAfter.mockImplementationOnce(async (afterSeq) => {
       server.state.reads.push(afterSeq);
       server.state.head = 13;
-      sync.observe(13);
+      sync.receive(message(13));
       return { messages: [message(11)], hasMore: false };
     });
     sync.onHead(11);
@@ -149,8 +178,8 @@ describe("RoomSeqSync", () => {
   it("remembers seqs seen before the baseline is known and uses them after init", async () => {
     const server = fakeServer(13);
     const { sync, seqs } = newSync(server);
-    sync.observe(13);
-    sync.onHead(13);
+    sync.onSessionReady(13);
+    sync.receive(message(13));
     await flush();
     expect(server.fetchAfter).not.toHaveBeenCalled();
     sync.init(10);
@@ -162,6 +191,7 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(12);
     const { sync, seqs } = newSync(server);
     sync.init(10);
+    await openSubscription(sync, server, 10);
     server.state.failNext = true;
     sync.onHead(12);
     await flush();
@@ -175,13 +205,86 @@ describe("RoomSeqSync", () => {
     const server = fakeServer(12);
     const { sync, seqs } = newSync(server);
     sync.init(10);
-    sync.observe(12);
+    await openSubscription(sync, server, 10);
+    sync.receive(message(12));
     sync.onHead(12);
-    sync.observe(12);
+    sync.receive(message(12));
     await flush();
     expect(server.fetchAfter).toHaveBeenCalledTimes(1);
     expect(seqs()).toEqual([11, 12]);
   });
+
+  it("starts a new read on readiness even when the previous connection's read is still pending", async () => {
+    const server = fakeServer(12);
+    const { sync, seqs } = newSync(server);
+    let completePrevious!: (slice: MessageSlice) => void;
+    server.fetchAfter.mockReturnValueOnce(
+      new Promise((resolve) => {
+        completePrevious = resolve;
+      }),
+    );
+    sync.init(10);
+    sync.onSessionReady(12);
+    sync.onSessionReady(null);
+    server.state.head = 13;
+    sync.onSessionReady(13);
+    await flush();
+    expect(seqs()).toEqual([11, 12, 13]);
+    completePrevious({ messages: [message(12)], hasMore: true });
+    await flush();
+    expect(server.fetchAfter.mock.calls).toEqual([[10], [10]]);
+  });
+
+  it.each(["before ready", "before history", "during read", "lost tail"])(
+    "settles the %s interleaving across 1,000 seeded runs",
+    async (timing) => {
+      vi.useFakeTimers();
+      let seed = 0x51a6;
+      try {
+        for (let round = 0; round < 1_000; round += 1) {
+          seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+          const baseline = 1 + (seed % 10_000);
+          const next = baseline + 1;
+          const server = fakeServer(baseline);
+          const { sync } = newSync(server);
+          const delivered: number[] = [];
+          sync.setDeliver((batch) =>
+            delivered.push(...batch.map((row) => row.seq)),
+          );
+          if (timing !== "before history") sync.init(baseline);
+          if (timing === "before ready") server.state.head = next;
+          if (timing === "during read") {
+            server.fetchAfter.mockImplementationOnce(async () => {
+              server.state.head = next;
+              sync.receive(message(next));
+              // The REST response can contain a duplicate of the live row.
+              return { messages: [message(next)], hasMore: false };
+            });
+          }
+          expect(server.fetchAfter).not.toHaveBeenCalled();
+          sync.onSessionReady(server.state.head);
+          if (timing === "before history") {
+            server.state.head = next;
+            sync.receive(message(next));
+            expect(server.fetchAfter).not.toHaveBeenCalled();
+            sync.init(baseline);
+          }
+          if (timing === "lost tail") {
+            // fetchAfter already took its snapshot. The broadcast for the next row is lost.
+            server.state.head = next;
+            setTimeout(() => sync.onHead(server.state.head), headsIntervalMs);
+            await flush();
+            expect(delivered).toEqual([]);
+            vi.advanceTimersByTime(headsIntervalMs);
+          }
+          await flush();
+          expect(delivered).toEqual([next]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("HeadsPoller", () => {

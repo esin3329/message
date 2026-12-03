@@ -19,7 +19,7 @@ import {
 } from "./sendQueue";
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
-type ReadyListener = (rooms: RoomHead[]) => void;
+type ReadyListener = (rooms: RoomHead[] | null) => void;
 let socket: AppSocket | null = null;
 const listeners = new Set<SocketListener>();
 const readyListeners = new Set<ReadyListener>();
@@ -28,6 +28,11 @@ const readyListeners = new Set<ReadyListener>();
 // heads interval (B2).
 let readyHeads: RoomHead[] | null = null;
 const ackTimeoutMs = 10_000;
+let refreshAttempt: {
+  target: AppSocket;
+  token: string;
+  waitingForReady: boolean;
+} | null = null;
 
 // B1: sync:heads while connected and visible (see messageSync.ts). The poller is independent of
 // the socket object so it survives reconnects; it only asks the current socket.
@@ -109,8 +114,6 @@ export function connectSocket(token: string): AppSocket {
   socket = created;
   bindQueueTransport(token);
   created.on("connect", () => {
-    // A fresh handshake means the old heads are gone until the next session:ready (B2).
-    readyHeads = null;
     for (const listener of listeners) listener(created);
     // Resend what was waiting for a connection, and compare room heads once (B1).
     sendTransportStateChanged();
@@ -120,8 +123,10 @@ export function connectSocket(token: string): AppSocket {
   // starts now cannot miss a message between the join and the read. Clients use the heads as
   // the anchor of the reconnect sync.
   created.on("session:ready", (ready) => {
+    if (socket !== created) return;
     readyHeads = ready.rooms;
     for (const listener of readyListeners) listener(ready.rooms);
+    if (refreshAttempt?.waitingForReady) retryRefresh(created);
   });
   // A handshake refused as `unauthorized` means the token we sent is stale (missed refresh,
   // laptop sleep, ...). Refresh it and reconnect with the new one; if the refresh cannot run
@@ -138,10 +143,12 @@ export function connectSocket(token: string): AppSocket {
   // has already stored the replacement token in auth, so re-handshake immediately instead of
   // waiting for the next scheduled refresh (a revoked session simply fails the new handshake).
   created.on("disconnect", (reason) => {
+    if (socket !== created) return;
+    refreshAttempt = null;
+    clearReady();
     sendTransportStateChanged();
     headsPoller.update();
-    if (reason === "io server disconnect" && socket === created)
-      created.connect();
+    if (reason === "io server disconnect") created.connect();
   });
   return created;
 }
@@ -151,11 +158,19 @@ export function getSocket(): AppSocket | null {
 }
 
 export function disconnectSocket(): void {
-  socket?.disconnect();
+  const previous = socket;
   socket = null;
+  refreshAttempt = null;
+  clearReady();
+  previous?.disconnect();
   markSocketActive(false);
   bindSendTransport(null);
   headsPoller.update();
+}
+
+function clearReady(): void {
+  readyHeads = null;
+  for (const listener of readyListeners) listener(null);
 }
 
 // Room heads from each periodic or reconnect sync:heads answer (B1).
@@ -178,20 +193,64 @@ export function onSessionReady(listener: ReadyListener): () => void {
 // socket that is actually connected can use the event; otherwise the (fresh) token goes into
 // a normal handshake.
 export function refreshSocketAuth(token: string): void {
-  if (!socket || !socket.connected) {
+  const target = socket;
+  if (!target) {
     connectSocket(token);
     return;
   }
-  socket.timeout(ackTimeoutMs).emit("auth:refresh", { token }, (error) => {
-    if (error) {
-      // The ack did not come back in time; fall back to a reconnect with the new token.
-      connectSocket(token);
+  const previous = target.auth;
+  target.auth = { token };
+  if (!target.connected) {
+    // Replace a handshake that may already have sent the old credentials.
+    if (target.active) target.disconnect();
+    connectSocket(token);
+    return;
+  }
+  if (typeof previous === "object" && previous.token === token) return;
+  if (!refreshAttempt) sendRefresh(target, token);
+}
+
+function retryRefresh(target: AppSocket): void {
+  if (refreshAttempt?.target !== target) return;
+  const auth = target.auth;
+  if (typeof auth !== "object" || typeof auth.token !== "string") return;
+  sendRefresh(target, auth.token, true);
+}
+
+function sendRefresh(target: AppSocket, token: string, retried = false): void {
+  const attempt = { target, token, waitingForReady: false };
+  refreshAttempt = attempt;
+  target.timeout(ackTimeoutMs).emit("auth:refresh", { token }, (error, ack) => {
+    if (refreshAttempt !== attempt || socket !== target || !target.connected)
+      return;
+    if (
+      !error &&
+      ack &&
+      "error" in ack &&
+      ack.error.code === "SESSION_SETUP_PENDING" &&
+      !retried
+    ) {
+      attempt.waitingForReady = true;
+      // The ready event may have reached us while the ack was in flight.
+      if (readyHeads) retryRefresh(target);
+      return;
     }
+    refreshAttempt = null;
+    if (error || !ack || "error" in ack) {
+      // connect() is a no-op on a connected socket. Force a fresh handshake with socket.auth.
+      target.disconnect().connect();
+      return;
+    }
+    // A peer tab can rotate again while the ack is in flight. Serialize updates so the server
+    // cannot finish an older verification after a newer one and roll the socket back.
+    const auth = target.auth;
+    if (
+      typeof auth === "object" &&
+      typeof auth.token === "string" &&
+      auth.token !== attempt.token
+    )
+      sendRefresh(target, auth.token);
   });
-  // Keep the handshake token in sync, so a later reconnect uses the newest token either way.
-  const auth = socket.auth;
-  if (typeof auth === "object" && auth !== null && "token" in auth)
-    auth.token = token;
 }
 
 export function onSocketConnect(listener: SocketListener): () => void {

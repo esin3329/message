@@ -15,10 +15,13 @@ import {
 } from "../sendQueue";
 import type { ChatMessage } from "../types";
 import RoomPage from "./RoomPage";
+import { HeadsPoller, headsIntervalMs, type RoomHead } from "../messageSync";
 
 const hub = vi.hoisted(() => ({
   live: new Set<(message: unknown) => void>(),
   heads: new Set<(rooms: { roomId: string; lastSeq: number }[]) => void>(),
+  ready: new Set<(rooms: RoomHead[] | null) => void>(),
+  currentReady: null as RoomHead[] | null,
   roomsGet: vi.fn(),
   roomGet: vi.fn(),
   roomPatch: vi.fn(),
@@ -69,7 +72,11 @@ vi.mock("../socket", () => ({
     hub.heads.add(listener);
     return () => hub.heads.delete(listener);
   },
-  onSessionReady: () => () => {},
+  onSessionReady: (listener: (rooms: RoomHead[] | null) => void) => {
+    hub.ready.add(listener);
+    if (hub.currentReady) listener(hub.currentReady);
+    return () => hub.ready.delete(listener);
+  },
   onRoomUpdated: () => () => {},
   onRoomDeleted: () => () => {},
   onMemberChanged: () => () => {},
@@ -119,6 +126,14 @@ function row(seq: number, extra: Partial<ChatMessage> = {}): ChatMessage {
   };
 }
 
+function deferredResponse() {
+  let resolve!: (response: unknown) => void;
+  const promise = new Promise<unknown>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe("RoomPage message flow (B1)", () => {
   let server: ChatMessage[];
   let connected: boolean;
@@ -128,10 +143,11 @@ describe("RoomPage message flow (B1)", () => {
   }>;
   const afterSeqReads: number[] = [];
 
-  function renderRoom(): void {
-    const queryClient = new QueryClient({
+  function renderRoom(
+    queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
-    });
+    }),
+  ): void {
     render(
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
@@ -156,6 +172,18 @@ describe("RoomPage message flow (B1)", () => {
         listener([{ roomId: "room-1", lastSeq }]);
     });
   }
+  function sessionReady(lastSeq: number | null): void {
+    hub.currentReady = lastSeq === null ? null : [{ roomId: room.id, lastSeq }];
+    act(() => {
+      for (const listener of hub.ready) listener(hub.currentReady);
+    });
+  }
+  async function openReadyRoom(): Promise<void> {
+    renderRoom();
+    await screen.findByText("메시지 3");
+    await waitFor(() => expect(afterSeqReads).toEqual([3]));
+    afterSeqReads.length = 0;
+  }
   async function typeAndSend(text: string): Promise<void> {
     const user = userEvent.setup();
     await user.type(screen.getByLabelText("메시지 입력"), text);
@@ -168,6 +196,8 @@ describe("RoomPage message flow (B1)", () => {
     resetInitialScreenForTests();
     hub.live.clear();
     hub.heads.clear();
+    hub.ready.clear();
+    hub.currentReady = [{ roomId: room.id, lastSeq: 3 }];
     afterSeqReads.length = 0;
     connected = true;
     sends = [];
@@ -183,8 +213,12 @@ describe("RoomPage message flow (B1)", () => {
     hub.roomPatch.mockResolvedValue({ ok: true, json: async () => room });
     hub.roomDelete.mockResolvedValue({ ok: true });
     hub.messagesGet.mockImplementation(
-      async ({ query }: { query: { afterSeq?: string } }) => {
-        if (query.afterSeq === undefined)
+      async ({
+        query,
+      }: {
+        query: { afterSeq?: string; beforeSeq?: string; limit?: string };
+      }) => {
+        if (query.limit === undefined)
           return {
             ok: true,
             json: async () => ({
@@ -192,13 +226,24 @@ describe("RoomPage message flow (B1)", () => {
               nextCursor: null,
             }),
           };
+        const limit = Number(query.limit);
         const after = Number(query.afterSeq);
-        afterSeqReads.push(after);
+        if (query.afterSeq !== undefined) afterSeqReads.push(after);
+        const candidates =
+          query.afterSeq !== undefined
+            ? server.filter((message) => message.seq > after)
+            : server.filter(
+                (message) =>
+                  !query.beforeSeq || message.seq < Number(query.beforeSeq),
+              );
         return {
           ok: true,
           json: async () => ({
-            messages: server.filter((message) => message.seq > after),
-            hasMore: false,
+            messages:
+              query.afterSeq !== undefined
+                ? candidates.slice(0, limit)
+                : candidates.slice(-limit),
+            hasMore: candidates.length > limit,
           }),
         };
       },
@@ -329,8 +374,7 @@ describe("RoomPage message flow (B1)", () => {
   });
 
   it("fills a seq gap from afterSeq and shows every message once", async () => {
-    renderRoom();
-    await screen.findByText("메시지 3");
+    await openReadyRoom();
     // 4 is saved but its broadcast is lost; 5 arrives live.
     server.push(row(4), row(5));
     liveArrives(row(5));
@@ -341,18 +385,146 @@ describe("RoomPage message flow (B1)", () => {
   });
 
   it("finds a lost last message from the periodic sync:heads answer, exactly once", async () => {
-    renderRoom();
-    await screen.findByText("메시지 3");
+    await openReadyRoom();
     server.push(row(4));
     headsArrive(3);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+
     expect(afterSeqReads).toEqual([]);
     headsArrive(4);
     expect(await screen.findByText("메시지 4")).toBeTruthy();
     headsArrive(4);
     liveArrives(row(4));
-    await new Promise((resolve) => setTimeout(resolve, 30));
+
     expect(textCount("메시지 4")).toBe(1);
     expect(afterSeqReads).toEqual([3]);
+  });
+  it("waits for readiness and merges messages saved before and after it while initial history is pending", async () => {
+    hub.currentReady = null;
+    const initial = deferredResponse();
+    hub.messagesGet.mockReturnValueOnce(initial.promise);
+    renderRoom();
+    await waitFor(() => expect(hub.messagesGet).toHaveBeenCalledOnce());
+    await waitFor(() => expect(hub.ready.size).toBe(1));
+
+    // (a) The subscription isn't ready and the broadcast is unavailable.
+    server.push(row(4));
+    headsArrive(4);
+    expect(afterSeqReads).toEqual([]);
+    sessionReady(4);
+    // (b) The ready listener is attached, but the history snapshot has not reached the UI.
+    server.push(row(5));
+    liveArrives(row(5));
+    expect(afterSeqReads).toEqual([]);
+    expect(textCount("메시지 5")).toBe(0);
+    await act(async () => {
+      initial.resolve({
+        ok: true,
+        json: async () => ({
+          messages: server.slice(0, 3).reverse(),
+          nextCursor: null,
+        }),
+      });
+    });
+    expect(await screen.findByText("메시지 4")).toBeTruthy();
+    expect(textCount("메시지 4")).toBe(1);
+    expect(textCount("메시지 5")).toBe(1);
+    expect(afterSeqReads).toEqual([3]);
+  });
+
+  it("starts a late visit from the highest cached seq across the legacy history pages", async () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["messages", room.id], {
+      pages: [
+        { messages: [row(4)], nextCursor: "m4" },
+        { messages: [row(5), row(3)], nextCursor: null },
+      ],
+      pageParams: [undefined, "m4"],
+    });
+    server.push(row(4), row(5), row(6));
+    hub.currentReady = [{ roomId: room.id, lastSeq: 6 }];
+    renderRoom(queryClient);
+    expect(await screen.findByText("메시지 6")).toBeTruthy();
+    expect(afterSeqReads).toEqual([5]);
+    expect(hub.messagesGet).toHaveBeenCalledExactlyOnceWith({
+      param: { id: room.id },
+      query: { afterSeq: "5", limit: "100" },
+    });
+    for (const seq of [3, 4, 5, 6]) expect(textCount(`메시지 ${seq}`)).toBe(1);
+  });
+
+  it("merges a live row during the reconnect read and recovers a lost tail on the next 30-second poll", async () => {
+    await openReadyRoom();
+    sessionReady(null);
+    server.push(row(4));
+    const snapshot = deferredResponse();
+    hub.messagesGet.mockReturnValueOnce(snapshot.promise);
+    sessionReady(4);
+    // (c) The response is pending and already includes a copy of the live row.
+    server.push(row(5));
+    liveArrives(row(5));
+    expect(textCount("메시지 5")).toBe(0);
+    const readRows = server.slice(3);
+    // (d) This row is committed after the snapshot and its broadcast fails.
+    server.push(row(6));
+    await act(async () => {
+      snapshot.resolve({
+        ok: true,
+        json: async () => ({ messages: readRows, hasMore: false }),
+      });
+    });
+    expect(await screen.findByText("메시지 4")).toBeTruthy();
+    expect(textCount("메시지 5")).toBe(1);
+    expect(textCount("메시지 6")).toBe(0);
+
+    const poller = new HeadsPoller({
+      isConnected: () => true,
+      isVisible: () => true,
+      request: vi
+        .fn()
+        .mockResolvedValueOnce({
+          kind: "ok",
+          rooms: [{ roomId: room.id, lastSeq: 5 }],
+        })
+        .mockResolvedValue({
+          kind: "ok",
+          rooms: [{ roomId: room.id, lastSeq: 6 }],
+        }),
+    });
+    poller.subscribe((rooms) => {
+      for (const listener of hub.heads) listener(rooms);
+    });
+    vi.useFakeTimers();
+    try {
+      poller.update();
+      await act(async () => vi.advanceTimersByTimeAsync(headsIntervalMs - 1));
+      expect(textCount("메시지 6")).toBe(0);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+    } finally {
+      poller.stop();
+      vi.useRealTimers();
+    }
+    expect(await screen.findByText("메시지 6")).toBeTruthy();
+    expect(textCount("메시지 6")).toBe(1);
+  });
+
+  it("retains old pages and exposes a marker that fills the large reconnect gap", async () => {
+    await openReadyRoom();
+    sessionReady(null);
+    server.push(...Array.from({ length: 600 }, (_, n) => row(n + 4)));
+    sessionReady(603);
+    const marker = await screen.findByText("여기 사이에 메시지가 더 있습니다");
+    expect(marker).toBeTruthy();
+    expect(textCount("메시지 3")).toBe(1);
+    expect(textCount("메시지 104")).toBe(1);
+    expect(textCount("메시지 103")).toBe(0);
+    expect(textCount("메시지 603")).toBe(1);
+    await userEvent.click(
+      screen.getByRole("button", { name: "이전 메시지 불러오기" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("여기 사이에 메시지가 더 있습니다")).toBeNull(),
+    );
+    for (const seq of [3, 4, 103, 104, 603])
+      expect(textCount(`메시지 ${seq}`)).toBe(1);
   });
 });

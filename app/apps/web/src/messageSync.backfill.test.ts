@@ -39,7 +39,8 @@ function fakeRoom() {
       rows.push(message(seq));
     return { messages: rows.slice(0, 100), hasMore: rows.length > 100 };
   });
-  const fetchNewest = vi.fn(async (limit: number): Promise<MessageSlice> => {
+  const fetchNewest = vi.fn(async (): Promise<MessageSlice> => {
+    const limit = 100;
     state.newestReads.push(limit);
     const from = Math.max(1, state.head - limit + 1);
     const rows: ChatMessage[] = [];
@@ -47,7 +48,8 @@ function fakeRoom() {
     return { messages: rows, hasMore: from > 1 };
   });
   const fetchBefore = vi.fn(
-    async (beforeSeq: number, limit: number): Promise<MessageSlice> => {
+    async (beforeSeq: number): Promise<MessageSlice> => {
+      const limit = 100;
       state.beforeReads.push({ beforeSeq, limit });
       const from = Math.max(1, beforeSeq - limit);
       const rows: ChatMessage[] = [];
@@ -59,24 +61,20 @@ function fakeRoom() {
 }
 
 function newSync(server: ReturnType<typeof fakeRoom>) {
-  const shown = new Map<string, number>();
-  const boundaries: Array<SyncBoundary | null> = [];
+  const shown: number[] = [];
+  const boundaries: SyncBoundary[][] = [];
   const sync = new RoomSeqSync({
     fetchAfter: server.fetchAfter,
     fetchNewest: server.fetchNewest,
     fetchBefore: server.fetchBefore,
-    onBoundary: (boundary) => boundaries.push(boundary),
+    onBoundaries: (active) => boundaries.push(active),
   });
-  sync.setDeliver((m) => shown.set(m.id, m.seq));
+  sync.setDeliver((batch) => shown.push(...batch.map((m) => m.seq)));
   return {
     sync,
     boundaries,
-    // A live message reaches the list (updateMessages) and the seq bookkeeping (observe).
-    live: (seq: number) => {
-      shown.set(`m${seq}`, seq);
-      sync.observe(seq);
-    },
-    seqs: () => [...shown.values()].sort((a, b) => a - b),
+    live: (seq: number) => sync.receive(message(seq)),
+    seqs: () => [...shown].sort((a, b) => a - b),
   };
 }
 
@@ -90,13 +88,11 @@ describe("RoomSeqSync gap rules (B2)", () => {
     server.state.head = 1100;
     const { sync, seqs } = newSync(server);
     sync.init(1000);
-    sync.onHead(1100);
+    sync.onSessionReady(1100);
     await flush();
     expect(server.state.afterReads).toEqual([1000]);
     expect(server.state.newestReads).toEqual([]);
-    expect(seqs()).toEqual(
-      Array.from({ length: 100 }, (_, n) => 1001 + n),
-    );
+    expect(seqs()).toEqual(Array.from({ length: 100 }, (_, n) => 1001 + n));
   });
 
   it("fills a 250-row gap with three forward reads", async () => {
@@ -104,12 +100,10 @@ describe("RoomSeqSync gap rules (B2)", () => {
     server.state.head = 1250;
     const { sync, seqs } = newSync(server);
     sync.init(1000);
-    sync.onHead(1250);
+    sync.onSessionReady(1250);
     await flush();
     expect(server.state.afterReads).toEqual([1000, 1100, 1200]);
-    expect(seqs()).toEqual(
-      Array.from({ length: 250 }, (_, n) => 1001 + n),
-    );
+    expect(seqs()).toEqual(Array.from({ length: 250 }, (_, n) => 1001 + n));
   });
 
   it("fills a gap at the threshold forward, not newest-first", async () => {
@@ -117,7 +111,7 @@ describe("RoomSeqSync gap rules (B2)", () => {
     server.state.head = 1000 + backfillThreshold;
     const { sync, seqs } = newSync(server);
     sync.init(1000);
-    sync.onHead(1000 + backfillThreshold);
+    sync.onSessionReady(1000 + backfillThreshold);
     await flush();
     expect(server.state.newestReads).toEqual([]);
     expect(server.state.afterReads.length).toBe(backfillThreshold / 100);
@@ -131,15 +125,16 @@ describe("RoomSeqSync gap rules (B2)", () => {
     const { sync, seqs, boundaries, live } = newSync(server);
     sync.init(1000);
     // The two live messages land while the first read is in flight.
-    server.fetchNewest.mockImplementationOnce(async (limit: number) => {
-      server.state.newestReads.push(limit);
+    server.fetchNewest.mockImplementationOnce(async () => {
+      server.state.newestReads.push(100);
       live(1601);
       live(1602);
+      expect(seqs()).toEqual([]);
       const rows: ChatMessage[] = [];
       for (let seq = 1501; seq <= 1600; seq += 1) rows.push(message(seq));
       return { messages: rows, hasMore: true };
     });
-    sync.onHead(1600);
+    sync.onSessionReady(1600);
     await flush();
     // Five backfill reads: the newest 100, then four below it — no forward read at all.
     expect(server.state.afterReads).toEqual([]);
@@ -148,19 +143,17 @@ describe("RoomSeqSync gap rules (B2)", () => {
       1501, 1401, 1301, 1201,
     ]);
     // Everything from 1101 up (including the live 1601..1602) is shown exactly once.
-    expect(seqs()).toEqual(
-      Array.from({ length: 502 }, (_, n) => 1101 + n),
-    );
+    expect(seqs()).toEqual(Array.from({ length: 502 }, (_, n) => 1101 + n));
     // The unfetched 1001..1100 became a boundary, not a loss.
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 1101 });
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 1000, beforeSeq: 1101 }]);
     // Scrolling to the boundary loads one window and closes the gap.
-    expect(await sync.loadBoundaryChunk()).toBe(false);
+    await sync.loadBoundaryChunk(boundaries.at(-1)![0]!);
     expect(server.state.beforeReads.at(-1)).toEqual({
       beforeSeq: 1101,
       limit: 100,
     });
     expect(seqs()).toEqual(Array.from({ length: 602 }, (_, n) => 1001 + n));
-    expect(boundaries.at(-1)).toBeNull();
+    expect(boundaries.at(-1)).toEqual([]);
     // Six requests in total, and no forward re-read afterwards.
     expect(
       server.state.newestReads.length +
@@ -176,15 +169,15 @@ describe("RoomSeqSync gap rules (B2)", () => {
     server.state.head = 900;
     const { sync, boundaries } = newSync(server);
     sync.init(100);
-    sync.onHead(900);
+    sync.onSessionReady(900);
     await flush();
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 401 });
-    expect(await sync.loadBoundaryChunk()).toBe(true);
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 301 });
-    expect(await sync.loadBoundaryChunk()).toBe(true);
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 201 });
-    expect(await sync.loadBoundaryChunk()).toBe(false);
-    expect(boundaries.at(-1)).toBeNull();
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 100, beforeSeq: 401 }]);
+    await sync.loadBoundaryChunk(boundaries.at(-1)![0]!);
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 100, beforeSeq: 301 }]);
+    await sync.loadBoundaryChunk(boundaries.at(-1)![0]!);
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 100, beforeSeq: 201 }]);
+    await sync.loadBoundaryChunk(boundaries.at(-1)![0]!);
+    expect(boundaries.at(-1)).toEqual([]);
     // The backfill itself read 801..500 newest-first; the chunks below the boundary follow it.
     expect(server.state.beforeReads.map((read) => read.beforeSeq)).toEqual([
       801, 701, 601, 501, 401, 301, 201,
@@ -196,9 +189,9 @@ describe("RoomSeqSync gap rules (B2)", () => {
     server.state.head = 1600;
     const { sync, boundaries } = newSync(server);
     sync.init(1000);
-    sync.onHead(1600);
+    sync.onSessionReady(1600);
     await flush();
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 1101 });
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 1000, beforeSeq: 1101 }]);
     // 1601..1603 were stored but their broadcasts never arrived; the next head report
     // reveals them.
     server.state.head = 1603;
@@ -207,6 +200,6 @@ describe("RoomSeqSync gap rules (B2)", () => {
     expect(server.state.afterReads).toEqual([1600]);
     expect(server.state.beforeReads.length).toBe(4);
     // The boundary is untouched.
-    expect(boundaries.at(-1)).toEqual({ belowSeq: 1101 });
+    expect(boundaries.at(-1)).toEqual([{ afterSeq: 1000, beforeSeq: 1101 }]);
   });
 });
