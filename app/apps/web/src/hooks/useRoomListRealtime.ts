@@ -44,9 +44,10 @@ export function useRoomListRealtime(selfId: string | undefined): void {
     };
 
     const offCreated = onRoomCreated(() => refetchSoon("all"));
-    const offUpdated = onRoomUpdated((update) =>
-      applyRoomRenamed(queryClient, update),
-    );
+    const offUpdated = onRoomUpdated((update) => {
+      // A rename can add rooms to, or drop them from, a search result.
+      if (applyRoomRenamed(queryClient, update)) refetchSoon("discover");
+    });
     const offDeleted = onRoomDeleted(({ roomId }) =>
       applyRoomDeleted(queryClient, roomId),
     );

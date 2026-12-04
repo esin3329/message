@@ -176,9 +176,20 @@ describe("화면별 제목과 포커스", () => {
     renderApp("/rooms/room-1");
     expect(
       await screen.findByRole("heading", {
-        name: "대화방을 불러오지 못했습니다.",
+        name: "서버에 문제가 생겼습니다. 잠시 뒤에 다시 시도해 주세요.",
       }),
     ).toBeTruthy();
+  });
+
+  it("조회가 네트워크로 실패하면 중앙 매핑의 네트워크 안내와 다시 시도를 보인다", async () => {
+    roomGet.mockRejectedValue(new TypeError("Failed to fetch"));
+    renderApp("/rooms/room-1");
+    expect(
+      await screen.findByRole("heading", {
+        name: "네트워크에 연결할 수 없습니다. 연결을 확인하고 다시 시도해 주세요.",
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "다시 시도" })).toBeTruthy();
   });
 
   it("방 정보를 불러오는 동안에는 '불러오는 중' 제목이다", () => {

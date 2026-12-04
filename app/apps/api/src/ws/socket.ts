@@ -11,8 +11,9 @@ import { allowedOrigins } from "../lib/constants.js";
 import { messageSendLimiter } from "../lib/rateLimit.js";
 import {
   conversationRoom,
+  excludedRooms,
   pendingRoom,
-  revokedRoom,
+  registerExpiredRooms,
 } from "./broadcast.js";
 import {
   ClientIdConflictError,
@@ -531,31 +532,34 @@ export function attachSocketServer(
     }
   }
 
+  // The expiry buckets that already started, read from the (injectable) clock.
+  function expiredRooms(): string[] {
+    const now = (options.now ?? Date.now)();
+    const expired: string[] = [];
+    for (const bucket of activeBuckets.keys())
+      if ((bucket - 1) * expiryBucketMs <= now)
+        expired.push(expiryRoom(bucket));
+    return expired;
+  }
+  // REST-triggered room, list, and member notices (routes/rooms.ts) share this boundary.
+  registerExpiredRooms(io, expiredRooms);
+
   // E1: one room-level emit with exclusion rooms, in a single synchronous section after the
   // transaction commit. `pending` holds sockets whose setup has not finished; `revoked` holds the
   // sockets of families whose revocation was decided (they are disconnected right after); the
   // started expiry buckets hold sockets whose access token already expired. A decision made
   // before this section is always honored; one made after it is "decided after the message".
   function emitNow(roomId: string, result: ChatMessage): void {
-    const now = (options.now ?? Date.now)();
-    const expiredBuckets: string[] = [];
-    for (const bucket of activeBuckets.keys())
-      if ((bucket - 1) * expiryBucketMs <= now)
-        expiredBuckets.push(expiryRoom(bucket));
     const conversation = conversationRoom(roomId);
-    const excluded = [pendingRoom, revokedRoom, ...expiredBuckets];
+    const excluded = excludedRooms(io);
     io.to(conversation).except(excluded).emit("message:new", result);
     // F3: list activity. Members get the preview; everyone else only learns that the room is
-    // active, so the text stays inside the membership.
-    const activity = {
-      roomId,
-      lastMessageAt: result.createdAt,
-      senderId: result.senderId,
-    };
+    // active, so neither the text nor who wrote it leaves the membership.
     io.to(conversation)
       .except(excluded)
       .emit("room:activity", {
-        ...activity,
+        roomId,
+        lastMessageAt: result.createdAt,
         lastMessage: {
           text: [...result.text].slice(0, lastMessagePreviewLength).join(""),
           sender: result.sender,
@@ -563,7 +567,8 @@ export function attachSocketServer(
         },
       });
     io.except([conversation, ...excluded]).emit("room:activity", {
-      ...activity,
+      roomId,
+      lastMessageAt: result.createdAt,
       lastMessage: null,
     });
   }

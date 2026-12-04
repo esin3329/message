@@ -54,55 +54,48 @@ describe("room list cache (F3)", () => {
     );
   });
 
-  it("moves a member room to the top with its preview and one more unread", () => {
-    const preview = {
-      text: "안녕",
-      sender: { id: "u2", username: "bob" },
-      createdAt: "2026-01-03T00:00:00.000Z",
-    };
-    const unplaced = applyRoomActivity(
-      client,
-      {
-        roomId: "b",
-        lastMessageAt: "2026-01-03T00:00:00.000Z",
-        senderId: "u2",
-        lastMessage: preview,
-      },
-      "u1",
-    );
-    expect(unplaced).toBeNull();
-    expect(idsOf(client, ["rooms", "mine"])).toEqual(["b", "a"]);
-    const moved = client.getQueryData<RoomPages>(["rooms", "mine"])!.pages[0]!
-      .rooms[0]!;
-    expect(moved).toMatchObject({ unreadCount: 4, lastMessage: preview });
+  const preview = (id: string, name: string, at: string) => ({
+    text: "안녕",
+    sender: { id, username: name },
+    createdAt: at,
+  });
+  const activityOf = (roomId: string, at: string, sender = "u2") => ({
+    roomId,
+    lastMessageAt: at,
+    lastMessage: preview(sender, sender === "u1" ? "alice" : "bob", at),
+  });
+  const mineIds = (): string[] => idsOf(client, ["rooms", "mine"]);
+  const mineFirst = (): RoomListItem =>
+    client.getQueryData<RoomPages>(["rooms", "mine"])!.pages[0]!.rooms[0]!;
+
+  it("moves a member room to its place with the preview and one more unread", () => {
+    const at = "2026-01-03T00:00:00.000Z";
+    expect(applyRoomActivity(client, activityOf("b", at), "u1")).toBeNull();
+    expect(mineIds()).toEqual(["b", "a"]);
+    expect(mineFirst()).toMatchObject({
+      unreadCount: 4,
+      lastMessage: preview("u2", "bob", at),
+    });
   });
 
   it("does not count my own message or a resent one as unread", () => {
-    const base = {
-      roomId: "b",
-      lastMessageAt: "2026-01-03T00:00:00.000Z",
-      lastMessage: {
-        text: "내 메시지",
-        sender: { id: "u1", username: "alice" },
-        createdAt: "2026-01-03T00:00:00.000Z",
-      },
-    };
-    applyRoomActivity(client, { ...base, senderId: "u1" }, "u1");
-    const mine = () =>
-      client.getQueryData<RoomPages>(["rooms", "mine"])!.pages[0]!.rooms[0]!;
-    expect(mine().unreadCount).toBe(3);
-    // The same activity announced again (idempotent resend) changes nothing.
-    applyRoomActivity(client, { ...base, senderId: "u2" }, "u1");
-    expect(mine().unreadCount).toBe(3);
+    const at = "2026-01-03T00:00:00.000Z";
+    applyRoomActivity(client, activityOf("b", at, "u1"), "u1");
+    expect(mineFirst().unreadCount).toBe(3);
+    // The same activity announced again (idempotent resend) changes nothing, and nothing needs
+    // a refetch.
+    expect(
+      applyRoomActivity(client, activityOf("b", at, "u2"), "u1"),
+    ).toBeNull();
+    expect(mineFirst().unreadCount).toBe(3);
   });
 
-  it("moves a public room without exposing a preview", () => {
+  it("moves a public room without exposing a preview or a sender", () => {
     applyRoomActivity(
       client,
       {
         roomId: "y",
         lastMessageAt: "2026-01-03T00:00:00.000Z",
-        senderId: "u2",
         lastMessage: null,
       },
       "u1",
@@ -121,7 +114,6 @@ describe("room list cache (F3)", () => {
         {
           roomId: "far",
           lastMessageAt: "2026-01-03T00:00:00.000Z",
-          senderId: "u2",
           lastMessage: null,
         },
         "u1",
@@ -129,16 +121,85 @@ describe("room list cache (F3)", () => {
     ).toBe("discover");
   });
 
+  it("keeps the server order when activity arrives out of order", () => {
+    // Rooms a (01-02) and b (01-02) start tied; the server puts the larger id first.
+    client.setQueryData(
+      ["rooms", "mine"],
+      pages(
+        room("c", {
+          isMember: true,
+          lastMessageAt: "2026-01-09T00:00:00.000Z",
+        }),
+        room("b", { isMember: true }),
+        room("a", { isMember: true }),
+      ),
+    );
+    // Room a got activity at 01-05 and b at 01-04, but b's event arrives first.
+    applyRoomActivity(
+      client,
+      activityOf("b", "2026-01-04T00:00:00.000Z"),
+      "u1",
+    );
+    expect(mineIds()).toEqual(["c", "b", "a"]);
+    applyRoomActivity(
+      client,
+      activityOf("a", "2026-01-05T00:00:00.000Z"),
+      "u1",
+    );
+    expect(mineIds()).toEqual(["c", "a", "b"]);
+    // A late event older than what the list shows is not applied; the caller refetches.
+    expect(
+      applyRoomActivity(
+        client,
+        activityOf("a", "2026-01-03T00:00:00.000Z"),
+        "u1",
+      ),
+    ).toBe("mine");
+    expect(mineIds()).toEqual(["c", "a", "b"]);
+  });
+
+  it("breaks activity ties by id, like the server", () => {
+    client.setQueryData(
+      ["rooms", "mine"],
+      pages(
+        room("z", {
+          isMember: true,
+          lastMessageAt: "2026-01-05T00:00:00.000Z",
+        }),
+        room("a", { isMember: true }),
+        room("m", {
+          isMember: true,
+          lastMessageAt: "2026-01-01T00:00:00.000Z",
+        }),
+      ),
+    );
+    applyRoomActivity(
+      client,
+      activityOf("m", "2026-01-05T00:00:00.000Z"),
+      "u1",
+    );
+    expect(mineIds()).toEqual(["z", "m", "a"]);
+  });
+
   it("renames, deletes and recounts in every list", () => {
-    applyRoomRenamed(client, { roomId: "x", name: "새 이름" });
+    expect(applyRoomRenamed(client, { roomId: "x", name: "새 이름" })).toBe(
+      false,
+    );
     applyMemberCount(client, { roomId: "a", memberCount: 9 });
     applyRoomDeleted(client, "b");
-    expect(idsOf(client, ["rooms", "mine"])).toEqual(["a"]);
+    expect(mineIds()).toEqual(["a"]);
     const discover = client.getQueryData<RoomPages>(["rooms", "discover", ""])!;
     expect(discover.pages[0]!.rooms[0]!.name).toBe("새 이름");
-    expect(
-      client.getQueryData<RoomPages>(["rooms", "mine"])!.pages[0]!.rooms[0]!
-        .memberCount,
-    ).toBe(9);
+    expect(mineFirst().memberCount).toBe(9);
+  });
+
+  it("asks for a refetch of searched lists on a rename, since the match may change", () => {
+    client.setQueryData(
+      ["rooms", "discover", "잡담"],
+      pages(room("x", { isMember: false, role: null })),
+    );
+    expect(applyRoomRenamed(client, { roomId: "x", name: "새 이름" })).toBe(
+      true,
+    );
   });
 });

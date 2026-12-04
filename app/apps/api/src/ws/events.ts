@@ -38,12 +38,12 @@ export type MemberChanged = {
   userId?: string;
   memberCount: number;
 };
-// F3: a message was stored. Members get `lastMessage` (text capped at 80 characters); everyone
-// else gets `lastMessage: null`, so message text never leaves the room's membership.
+// F3: a message was stored. Members get `lastMessage` (text capped at 80 characters, with its
+// sender); everyone else gets `lastMessage: null` and no sender at all, so neither the text nor
+// who wrote it leaves the room's membership.
 export type RoomActivity = {
   roomId: string;
   lastMessageAt: string;
-  senderId: string;
   lastMessage: {
     text: string;
     sender: { id: string; username: string };

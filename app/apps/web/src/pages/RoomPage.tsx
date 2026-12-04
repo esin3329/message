@@ -29,11 +29,7 @@ import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
 import { RoomSeqSync, type SyncBoundary } from "../messageSync";
-import {
-  ApiRequestError,
-  errorMessage,
-  requestError,
-} from "../errorMessages";
+import { ApiRequestError, errorMessage, requestError } from "../errorMessages";
 import {
   onMemberChanged,
   onNewMessage,
@@ -140,7 +136,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         param: { id: roomId },
       });
       if (response.status === 404) return null;
-      if (!response.ok) throw new Error("대화방을 불러오지 못했습니다");
+      if (!response.ok) throw await requestError(response);
       return response.json();
     },
   });
@@ -605,7 +601,10 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     queryClient,
   ]);
 
-  const roomError = roomQuery.error?.message ?? "대화방을 찾을 수 없습니다";
+  // F5: a failed lookup goes through the central mapping; a missing room (404) is not an error.
+  const roomError = roomQuery.isError
+    ? errorMessage(roomQuery.error)
+    : "대화방을 찾을 수 없습니다";
   useDocumentTitle(
     roomQuery.isPending
       ? "불러오는 중"

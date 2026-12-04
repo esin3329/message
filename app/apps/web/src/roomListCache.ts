@@ -42,13 +42,19 @@ function patchAll(
   );
 }
 
+// Patches the name everywhere. A search (`q`) list also depends on the name for *which* rooms it
+// holds, so a cached search list cannot be fixed in place: this returns true when one exists and
+// the caller refetches the discover lists.
 export function applyRoomRenamed(
   queryClient: QueryClient,
   { roomId, name }: RoomUpdated,
-): void {
+): boolean {
   patchAll(queryClient, (room) =>
     room.id === roomId && room.name !== name ? { ...room, name } : room,
   );
+  return queryClient
+    .getQueriesData<RoomPages>({ queryKey: ["rooms", "discover"] })
+    .some(([key, data]) => data && typeof key[2] === "string" && key[2] !== "");
 }
 
 export function applyRoomDeleted(
@@ -70,10 +76,23 @@ export function applyMemberCount(
   );
 }
 
-function moveToTop(
+// The server sorts lists by activity: `lastMessageAt ?? createdAt` descending, then id descending.
+const activityTime = (room: RoomListItem): number =>
+  Date.parse(room.lastMessageAt ?? room.createdAt);
+const sortsBefore = (a: RoomListItem, b: RoomListItem): boolean =>
+  activityTime(a) > activityTime(b) ||
+  (activityTime(a) === activityTime(b) && a.id > b.id);
+
+// Applies newer activity to a room and puts it where the server's order would: events can arrive
+// late or out of order, so the room goes in front of the first room it sorts before, not blindly
+// to the top. Activity that is not newer than what the list shows changes nothing (a resent
+// message is announced again with its original time); `stale` reports that case so the caller can
+// refetch when the event was older but different from what was counted.
+function reposition(
   data: RoomPages | undefined,
   activity: RoomActivity,
   selfId: string | undefined,
+  outcome: { stale: boolean },
 ): RoomPages | undefined {
   if (!data) return data;
   let found: RoomListItem | undefined;
@@ -87,13 +106,13 @@ function moveToTop(
   });
   if (!found) return data;
   const current: RoomListItem = found;
-  // A resent message is announced again with its original time; only newer activity moves a room
-  // and counts as unread.
-  const newer =
-    !current.lastMessageAt ||
-    Date.parse(activity.lastMessageAt) > Date.parse(current.lastMessageAt);
-  if (!newer) return data;
+  const time = Date.parse(activity.lastMessageAt);
+  if (current.lastMessageAt && time <= Date.parse(current.lastMessageAt)) {
+    outcome.stale = time < Date.parse(current.lastMessageAt);
+    return data;
+  }
   const member = current.isMember;
+  const senderId = activity.lastMessage?.sender.id;
   const updated: RoomListItem = {
     ...current,
     lastMessageAt: activity.lastMessageAt,
@@ -102,16 +121,35 @@ function moveToTop(
         ? activity.lastMessage
         : current.lastMessage,
     unreadCount:
-      member && activity.senderId !== selfId
+      member && senderId !== undefined && senderId !== selfId
         ? Math.min(99, current.unreadCount + 1)
         : current.unreadCount,
   };
-  const [first, ...rest] = pages;
-  if (!first) return data;
-  return {
-    ...data,
-    pages: [{ ...first, rooms: [updated, ...first.rooms] }, ...rest],
-  };
+  let placed = false;
+  const placedPages = pages.map((page) => {
+    if (placed) return page;
+    const index = page.rooms.findIndex((room) => sortsBefore(updated, room));
+    if (index < 0) return page;
+    placed = true;
+    return {
+      ...page,
+      rooms: [
+        ...page.rooms.slice(0, index),
+        updated,
+        ...page.rooms.slice(index),
+      ],
+    };
+  });
+  if (!placed) {
+    // Older than every loaded room: it keeps the end of the loaded part.
+    const last = placedPages.at(-1);
+    if (!last) return data;
+    placedPages[placedPages.length - 1] = {
+      ...last,
+      rooms: [...last.rooms, updated],
+    };
+  }
+  return { ...data, pages: placedPages };
 }
 
 function isLoaded(
@@ -128,9 +166,9 @@ function isLoaded(
     );
 }
 
-// Moves the active room to the top of the list it is in (lists sort by activity). Returns the
-// scope whose list cannot place the room because it is not among the loaded pages; the caller
-// refetches that scope.
+// Moves the active room to its place in the list it is in. Returns the scope whose list needs a
+// refetch: the room is not among the loaded pages, or the event was older than what the list
+// shows and was not applied.
 export function applyRoomActivity(
   queryClient: QueryClient,
   activity: RoomActivity,
@@ -138,9 +176,12 @@ export function applyRoomActivity(
 ): Scope | null {
   // `lastMessage` is present only when the event came through the room's membership.
   const scope: Scope = activity.lastMessage ? "mine" : "discover";
+  const outcome = { stale: false };
   queryClient.setQueriesData<RoomPages>(
     { queryKey: ["rooms", scope] },
-    (data) => moveToTop(data, activity, selfId),
+    (data) => reposition(data, activity, selfId, outcome),
   );
-  return isLoaded(queryClient, scope, activity.roomId) ? null : scope;
+  return outcome.stale || !isLoaded(queryClient, scope, activity.roomId)
+    ? scope
+    : null;
 }

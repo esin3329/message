@@ -19,7 +19,11 @@ import {
 } from "../services/room.service.js";
 
 import type { Server } from "socket.io";
-import { conversationRoom, emitPublic } from "../ws/broadcast.js";
+import {
+  conversationRoom,
+  emitPublic,
+  emitToConversation,
+} from "../ws/broadcast.js";
 import type {
   MemberChanged,
   RoomCreated,
@@ -36,7 +40,7 @@ function emitMemberChange(
   userId: string,
   memberCount: number,
 ): void {
-  io.to(conversationRoom(roomId)).emit(event, {
+  emitToConversation(io, roomId, event, {
     roomId,
     userId,
     memberCount,

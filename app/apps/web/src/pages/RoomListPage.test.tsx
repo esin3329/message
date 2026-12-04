@@ -172,7 +172,6 @@ describe("방 목록 (F3, F5)", () => {
       hub.emit("room:activity", {
         roomId: "mine-2",
         lastMessageAt: "2026-01-04T00:00:00.000Z",
-        senderId: "u2",
         lastMessage: {
           text: "새 소식",
           sender: { id: "u2", username: "bob" },

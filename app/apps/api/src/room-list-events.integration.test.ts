@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { io as createSocketClient } from "socket.io-client";
 import { prisma } from "./lib/db.js";
 import { roomCreateLimiter } from "./lib/rateLimit.js";
+import {
+  markFamilyRevoked,
+  unmarkFamilyRevoked,
+  verifyAccessToken,
+} from "./lib/session.js";
 import app from "./app.js";
 import {
   allowAllSends,
@@ -146,7 +152,6 @@ describe("room list notices (F3)", () => {
         {
           roomId,
           lastMessageAt: sent.createdAt,
-          senderId: alice.user.id,
           lastMessage: {
             text: expectedPreview,
             sender: alice.user,
@@ -159,11 +164,15 @@ describe("room list notices (F3)", () => {
       {
         roomId,
         lastMessageAt: sent.createdAt,
-        senderId: alice.user.id,
         lastMessage: null,
       },
     ]);
     expect(JSON.stringify(outsiderSeen)).not.toContain("비밀");
+    // Not even who wrote it: the public copy has no sender.
+    expect(JSON.stringify(outsiderSeen.activity)).not.toContain(alice.user.id);
+    expect(JSON.stringify(outsiderSeen.activity)).not.toContain(
+      alice.user.username,
+    );
   });
 
   it("tells non-members the new head count, but who joined or left only to members", async () => {
@@ -225,37 +234,129 @@ describe("room list notices (F3)", () => {
   });
 });
 
-describe("room list notices skip sockets that are not set up yet (F3)", () => {
-  it("does not deliver public notices to a socket still in `pending`", async () => {
-    const release: { open?: () => void } = {};
-    const held = new Promise<void>((resolve) => {
-      release.open = resolve;
-    });
-    const realtime = await startRealtime({
-      onSetupStage: async (_socket, stage) => {
-        if (stage === "joined") await held;
+type Gate = { promise: Promise<void>; open: () => void };
+const newGate = (): Gate => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  return { promise, open: resolve };
+};
+
+async function familyIdOf(user: TestUser): Promise<string> {
+  const session = await prisma.session.findFirst({
+    where: { userId: user.user.id },
+    orderBy: { createdAt: "desc" },
+    select: { familyId: true },
+  });
+  if (!session) throw new Error("no session for user");
+  return session.familyId;
+}
+
+const total = (seen: Seen): number =>
+  Object.values(seen).reduce((sum, events) => sum + events.length, 0);
+
+// E1/F3: room, list, and member notices obey the same exclusion rooms as `message:new`: a socket
+// that is still in setup (pending), whose revocation was decided (revoked), or whose expiry bucket
+// started receives none of them, member copies included.
+describe("room, list, and member notices honor the exclusion rooms (F3/E1)", () => {
+  let realtime: TestRealtime;
+  let owner: TestUser;
+  let actor: TestUser;
+  let watcher: TestUser;
+  let ownerSocket: TestSocket;
+  let fakeNow = Date.now();
+  let gate: Gate | undefined;
+
+  beforeAll(async () => {
+    allowAllSends();
+    vi.spyOn(roomCreateLimiter, "hit").mockReturnValue({ allowed: true });
+    realtime = await startRealtime({
+      now: () => fakeNow,
+      onSetupStage: async (socket, stage) => {
+        if (stage === "joined" && socket.data.userId === watcher.user.id)
+          await gate?.promise;
       },
     });
-    const creator = await registerUser("creator");
-    const watcher = await registerUser("watcher");
-    try {
-      const { io: client } = await import("socket.io-client");
-      const pending = client(realtime.url, {
+    owner = await registerUser("owner");
+    actor = await registerUser("actor");
+    watcher = await registerUser("watcher");
+    ownerSocket = await connectReady(realtime.url, owner);
+  });
+  afterAll(async () => {
+    gate?.open();
+    ownerSocket.disconnect();
+    vi.restoreAllMocks();
+    await realtime.close();
+    await cleanupTestData();
+    await prisma.$disconnect();
+  });
+
+  // Every notice type, one action each, in a room the watcher is a member of.
+  async function exercise(roomId: string): Promise<void> {
+    await createRoom(owner);
+    await call("PATCH", `/api/rooms/${roomId}`, owner, { name: "이름 변경" });
+    await joinRoom(actor, roomId);
+    expectMessage(await sendMessage(ownerSocket, { roomId, text: "안녕" }));
+    await call("DELETE", `/api/rooms/${roomId}/members/me`, actor);
+    await call("DELETE", `/api/rooms/${roomId}`, owner);
+  }
+
+  it.each(["pending", "revoked", "expired"] as const)(
+    "sends a %s socket no room, list, or member notice",
+    async (state) => {
+      const roomId = await createRoom(owner);
+      await joinRoom(watcher, roomId);
+      gate = state === "pending" ? newGate() : undefined;
+      const socket = createSocketClient(realtime.url, {
         auth: { token: watcher.accessToken },
         reconnection: false,
         transports: ["websocket"],
+      }) as TestSocket;
+      const seen = watch(socket);
+      const ready = new Promise<void>((resolve) =>
+        socket.once("session:ready", () => resolve()),
+      );
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", () => resolve());
+        socket.once("connect_error", reject);
       });
-      const created: RoomCreated[] = [];
-      pending.on("room:created", (event: RoomCreated) => created.push(event));
-      await new Promise<void>((resolve) => pending.once("connect", resolve));
-      await createRoom(creator);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(created).toEqual([]);
-      pending.disconnect();
-    } finally {
-      release.open?.();
-      await realtime.close();
-      await cleanupTestData();
-    }
-  });
+      let revocation: ReturnType<typeof markFamilyRevoked> | undefined;
+      try {
+        if (state === "pending") {
+          // Held in `pending`, with its conversation rooms already joined.
+          await waitFor(() =>
+            [...realtime.io.sockets.sockets.values()].some(
+              (held) =>
+                held.data.userId === watcher.user.id &&
+                held.rooms.has("pending") &&
+                held.rooms.has(`conversation:${roomId}`),
+            ),
+          );
+        } else {
+          await ready;
+          if (state === "revoked")
+            revocation = markFamilyRevoked(await familyIdOf(watcher));
+          else
+            fakeNow =
+              (await verifyAccessToken(watcher.accessToken)).expiresAt + 30_000;
+        }
+        await exercise(roomId);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(total(seen)).toBe(0);
+
+        // The same actions reach the socket once the boundary is lifted.
+        gate?.open();
+        if (revocation)
+          unmarkFamilyRevoked(await familyIdOf(watcher), revocation);
+        fakeNow = Date.now();
+        await ready;
+        const created = await createRoom(owner);
+        await waitFor(() =>
+          seen.created.some((event) => event.roomId === created),
+        );
+      } finally {
+        gate?.open();
+        fakeNow = Date.now();
+        socket.disconnect();
+      }
+    },
+  );
 });
