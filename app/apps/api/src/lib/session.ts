@@ -379,14 +379,19 @@ export async function findRefreshFamilyId(
 // and reuse detection only matter for tokens that can still be presented, and an expired token
 // is rejected before either is consulted. Session.replacedById is a plain column, not a
 // foreign key, so deleting in any order cannot violate a constraint.
+// The delete runs in its own transaction on purpose: the better-sqlite3 adapter executes a
+// query issued outside a transaction on the same connection as any open interactive
+// transaction, so a bare deleteMany issued while one is open would be rolled back with it.
+// Starting a transaction goes through the adapter's mutex and waits for the open one to end.
 export const expiredSessionRetentionMs = 24 * 60 * 60 * 1000;
 export async function purgeExpiredSessions(
   now: Date = new Date(),
 ): Promise<number> {
-  const { count } = await prisma.session.deleteMany({
-    where: {
-      expiresAt: { lt: new Date(now.getTime() - expiredSessionRetentionMs) },
-    },
+  const cutoff = new Date(now.getTime() - expiredSessionRetentionMs);
+  return prisma.$transaction(async (tx) => {
+    const { count } = await tx.session.deleteMany({
+      where: { expiresAt: { lt: cutoff } },
+    });
+    return count;
   });
-  return count;
 }

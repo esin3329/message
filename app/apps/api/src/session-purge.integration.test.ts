@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   afterAll,
   afterEach,
@@ -231,5 +232,43 @@ describe("expired session purge (C6)", () => {
     });
     expect(rows.length).toBe(3);
     expect(rows.every((row) => row.revokedAt !== null)).toBe(true);
+  });
+
+  it("is not rolled back with an interactive transaction that is open while it runs", async () => {
+    const { userId } = await newAccount();
+    const tag = randomBytes(4).toString("hex");
+    const stale = new Date(startedAt - 3 * expiredSessionRetentionMs);
+    await insert({
+      id: `${tag}-x`,
+      familyId: `${tag}-x`,
+      userId,
+      expiresAt: stale,
+    });
+
+    const isOpen = Promise.withResolvers<void>();
+    const mayFinish = Promise.withResolvers<void>();
+    const rolledBack = prisma
+      .$transaction(async (tx) => {
+        await tx.session.count();
+        isOpen.resolve();
+        await mayFinish.promise;
+        throw new Error("abort the open transaction");
+      })
+      .catch((error: unknown) => error);
+    await isOpen.promise;
+
+    // Issued while the transaction is open; it must wait for it instead of joining it.
+    const purged = purgeExpiredSessions(new Date(startedAt));
+    // A real, short delay: the only way to give an implementation that wrongly joins the open
+    // transaction time to run its DELETE before the rollback. The assertions below hold for a
+    // correct implementation however long this takes, so the delay cannot make the test flaky.
+    await sleep(50);
+    mayFinish.resolve();
+    expect(await rolledBack).toBeInstanceOf(Error);
+
+    expect(await purged).toBeGreaterThanOrEqual(1);
+    expect(
+      await prisma.session.count({ where: { id: { startsWith: tag } } }),
+    ).toBe(0);
   });
 });
