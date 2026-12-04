@@ -1,6 +1,10 @@
 import { prisma } from "../lib/db.js";
 import { ApiError } from "../lib/errors.js";
-import { hashPassword, verifyPassword } from "../lib/password.js";
+import {
+  dummyPasswordHash,
+  hashPassword,
+  verifyPassword,
+} from "../lib/password.js";
 
 export type UserProfile = { id: string; username: string };
 
@@ -33,8 +37,12 @@ export async function authenticateUser(
   password: string,
 ): Promise<UserProfile | null> {
   const user = await prisma.user.findUnique({ where: { username } });
-  if (!user || !(await verifyPassword(password, user.passwordHash)))
-    return null;
+  // D2: derive for unknown usernames too, so response time does not reveal which accounts exist.
+  const matches = await verifyPassword(
+    password,
+    user?.passwordHash ?? dummyPasswordHash,
+  );
+  if (!user || !matches) return null;
   return { id: user.id, username: user.username };
 }
 

@@ -1,11 +1,14 @@
 import { Hono, type Context } from "hono";
+import { createMiddleware } from "hono/factory";
 import { zValidator } from "@hono/zod-validator";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
 import { env } from "../lib/env.js";
+import { allowedOrigins } from "../lib/constants.js";
 import { errorBody } from "../lib/errors.js";
+import { checkOrigin } from "../lib/originPolicy.js";
 import {
   clientAddress,
   limitRequests,
@@ -97,6 +100,25 @@ const loginLimit = rateLimiter({
     c.json(errorBody("RATE_LIMITED", "요청 횟수를 초과했습니다"), 429),
 });
 
+// D3: the endpoints that act on the refresh cookie accept only requests that provably come from
+// an allowed origin. It runs before any limiter, so a rejected request never spends a family's
+// refresh budget.
+const trustedOrigin = createMiddleware<AuthEnv>(async (c, next) => {
+  const decision = checkOrigin(
+    {
+      origin: c.req.header("Origin"),
+      secFetchSite: c.req.header("Sec-Fetch-Site"),
+    },
+    allowedOrigins,
+  );
+  if (decision === "reject")
+    return c.json(
+      errorBody("ORIGIN_REJECTED", "허용되지 않은 출처의 요청입니다"),
+      403,
+    );
+  await next();
+});
+
 type AuthEnv = { Variables: AuthVariables };
 const addressKey = (c: Context<AuthEnv>): string | undefined => {
   const address = clientAddress(c);
@@ -151,7 +173,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
       user,
     });
   })
-  .post("/refresh", refreshLimit, async (c) => {
+  .post("/refresh", trustedOrigin, refreshLimit, async (c) => {
     const token = getCookie(c, refreshCookie);
     if (!token)
       return c.json(
@@ -201,7 +223,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
       expiresAt: result.expiresAt,
     });
   })
-  .post("/logout", async (c) => {
+  .post("/logout", trustedOrigin, async (c) => {
     const familyId = await revokeRefreshToken(getCookie(c, refreshCookie));
     if (familyId)
       getRealtimeServer()?.in(`session:${familyId}`).disconnectSockets(true);

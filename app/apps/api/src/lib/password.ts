@@ -78,3 +78,11 @@ export async function verifyPassword(
     return false;
   }
 }
+
+// D2: login for an unknown username must cost the same as login for a known one. This is a
+// well-formed hash (accepted parameters, 16-byte salt, 32-byte tag) of a password nobody knows.
+// Verifying against it runs a full derivation through the same FIFO gate as a real check, so
+// the cost does not depend on whether the account exists. It is a fixed value, not generated
+// per process, so the work stays identical across restarts.
+export const dummyPasswordHash =
+  "argon2id$m=19456,t=2,p=1$S9gsbOrQOVdcHieNdY5xhQ$K9hfc5-YybsGFSVbJ0h0QVrtu_Jerf0W-x7Sg-m0rcQ";

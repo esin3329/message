@@ -97,7 +97,7 @@ describe("SQLite-backed authentication and room access", () => {
 
     const firstRotation = await app.request("/api/auth/refresh", {
       method: "POST",
-      headers: { Cookie: alice.cookie },
+      headers: { Cookie: alice.cookie, Origin: "http://localhost:5173" },
     });
     expect(firstRotation.status).toBe(200);
     const rotated = (await firstRotation.json()) as { accessToken: string };
@@ -160,7 +160,7 @@ describe("SQLite-backed authentication and room access", () => {
     const account = await registerAndLogin(`${runId}-rotate`);
     const refresh = await app.request("/api/auth/refresh", {
       method: "POST",
-      headers: { Cookie: account.cookie },
+      headers: { Cookie: account.cookie, Origin: "http://localhost:5173" },
     });
     const replacementCookie = refresh.headers
       .get("set-cookie")
@@ -174,12 +174,15 @@ describe("SQLite-backed authentication and room access", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 121_000 });
     const replay = await app.request("/api/auth/refresh", {
       method: "POST",
-      headers: { Cookie: account.cookie },
+      headers: { Cookie: account.cookie, Origin: "http://localhost:5173" },
     });
     expect(replay.status).toBe(401);
     const replacementReplay = await app.request("/api/auth/refresh", {
       method: "POST",
-      headers: { Cookie: `refreshToken=${replacementCookie}` },
+      headers: {
+        Cookie: `refreshToken=${replacementCookie}`,
+        Origin: "http://localhost:5173",
+      },
     });
     expect(replacementReplay.status).toBe(401);
     const oldAccess = await app.request("/api/auth/me", {
@@ -228,7 +231,7 @@ describe("SQLite-backed authentication and room access", () => {
 
       const refresh = await app.request("/api/auth/refresh", {
         method: "POST",
-        headers: { Cookie: owner.cookie },
+        headers: { Cookie: owner.cookie, Origin: "http://localhost:5173" },
       });
       expect(refresh.status).toBe(200);
       // A1: a replay inside the 120 s grace window is a lost-response retry, not theft;
@@ -236,7 +239,7 @@ describe("SQLite-backed authentication and room access", () => {
       vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 121_000 });
       const replay = await app.request("/api/auth/refresh", {
         method: "POST",
-        headers: { Cookie: owner.cookie },
+        headers: { Cookie: owner.cookie, Origin: "http://localhost:5173" },
       });
       expect(replay.status).toBe(401);
       await new Promise<void>((resolve) => {
@@ -292,7 +295,7 @@ describe("SQLite-backed authentication and room access", () => {
 
       const logout = await app.request("/api/auth/logout", {
         method: "POST",
-        headers: { Cookie: account.cookie },
+        headers: { Cookie: account.cookie, Origin: "http://localhost:5173" },
       });
       expect(logout.status).toBe(204);
       await new Promise<void>((resolve) => {
@@ -308,7 +311,7 @@ describe("SQLite-backed authentication and room access", () => {
       expect(meAfter.status).toBe(401);
       const refreshAfter = await app.request("/api/auth/refresh", {
         method: "POST",
-        headers: { Cookie: account.cookie },
+        headers: { Cookie: account.cookie, Origin: "http://localhost:5173" },
       });
       expect(refreshAfter.status).toBe(401);
       const stored = await prisma.message.count({

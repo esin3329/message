@@ -37,7 +37,11 @@ function post(
   body: unknown,
   options: { token?: string; cookie?: string; address?: string } = {},
 ): Response | Promise<Response> {
-  const headers = new Headers({ "Content-Type": "application/json" });
+  // D3: refresh and logout only answer requests from an allowed origin, as a browser sends them.
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Origin: "http://localhost:5173",
+  });
   if (options.token) headers.set("Authorization", `Bearer ${options.token}`);
   if (options.cookie) headers.set("Cookie", options.cookie);
   return app.request(

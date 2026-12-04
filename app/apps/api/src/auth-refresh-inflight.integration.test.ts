@@ -65,7 +65,10 @@ const cookieOf = (response: Response): string => {
 const refresh = (cookieValue: string): Promise<Response> =>
   app.request("/api/auth/refresh", {
     method: "POST",
-    headers: { Cookie: `refreshToken=${cookieValue}` },
+    headers: {
+      Cookie: `refreshToken=${cookieValue}`,
+      Origin: "http://localhost:5173",
+    },
   });
 
 async function newAccount(): Promise<Account> {
@@ -126,12 +129,18 @@ describe("refresh requests held in flight", () => {
     const held = (signing.held = hold(new Error("injected signing failure")));
     const rotation = app.request("/api/auth/refresh", {
       method: "POST",
-      headers: { Cookie: `refreshToken=${rotating.cookie}` },
+      headers: {
+        Cookie: `refreshToken=${rotating.cookie}`,
+        Origin: "http://localhost:5173",
+      },
     });
     await held.reached;
     const logout = await app.request("/api/auth/logout", {
       method: "POST",
-      headers: { Cookie: `refreshToken=${leaving.cookie}` },
+      headers: {
+        Cookie: `refreshToken=${leaving.cookie}`,
+        Origin: "http://localhost:5173",
+      },
     });
     expect(logout.status).toBe(204);
     held.release();

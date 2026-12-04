@@ -51,6 +51,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `INVALID_CREDENTIALS`    | 401                    | 로그인 실패                                                                          | 입력 수정                                                 |
 | `INVALID_SESSION`        | 401(refresh), 소켓 ack | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료·폐기, 재인증 토큰 불일치 등 | **인증 거부**: 세션 종료, `/login?reason=expired`         |
 | `SESSION_REUSED`         | 401(refresh)           | 유예 밖 재사용, 두 단계 이전 토큰, 유예 상한 초과, 폐기된 계열                       | **인증 거부**: 세션 종료, `/login?reason=expired`         |
+| `ORIGIN_REJECTED`        | 403(refresh, logout)   | 요청 출처가 허용 목록에 없거나 판정할 수 없음(아래 "출처 검증")                      | **인증 거부**: 세션 종료, `/login?reason=expired`         |
 | `CLIENT_ID_CONFLICT`     | 소켓 ack               | 같은 `clientId`가 이미 다른 방·다른 내용으로 저장되어 있음                           | 자동 재시도 없이 실패로 두고, 새 `clientId`로 다시 보내기 |
 | `PAYLOAD_TOO_LARGE`      | 413                    | `/api/csp-report` 본문이 16KB 초과                                                   | -                                                         |
 | `UNSUPPORTED_MEDIA_TYPE` | 415                    | `/api/csp-report`의 지원하지 않는 Content-Type                                       | -                                                         |
@@ -65,6 +66,21 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 클라이언트는 `error.code`로 분기하고 `error.message`는 서버 로그와 디버깅용으로만 쓴다. 화면에 보이는 문구는 클라이언트가 코드마다 한국어로 따로 정한다(`errorMessages.ts`). 네트워크 오류(`fetch`의 `TypeError`)와 타임아웃은 코드가 없으므로 클라이언트가 `NETWORK_ERROR`·`TIMEOUT`으로 구분해 안내한다. 방 참여 실패는 현재 화면에서 `role="alert"`로 알리고, 이력 조회 오류는 "다시 시도"를 제공한다.
 
 refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVALID_SESSION`, `SESSION_REUSED`, `ORIGIN_REJECTED`)은 **인증 거부**로 세션을 끝낸다. 네트워크 오류, 타임아웃(8초), `5xx`, `429`는 **재시도 가능**으로 로그인 상태를 유지하고 0.5·2·4·8·16·32초(±20% 지터, 첫 요청 시각 + 115초 안에서 종료) 간격으로 다시 시도한다. 그래도 실패하면 현재 화면 위 재로그인 대화상자를 띄우며 보낼 큐와 입력 내용은 유지한다.
+
+## 출처 검증 (D3)
+
+쿠키를 읽는 `POST /api/auth/refresh`와 `POST /api/auth/logout`은 `SameSite=Strict`에 더해 요청 헤더로 출처를 확인한다. 검사는 속도 제한보다 먼저 실행되어, 거부된 요청은 세션도 refresh 예산도 건드리지 않는다. `login`, `register`와 Bearer로 인증하는 경로에는 적용하지 않는다. 판정은 위에서부터 처음 맞는 규칙 하나로 끝난다.
+
+1. `Origin`이 있고 `null`이 아니면 `CORS_ORIGINS`(스킴·호스트·포트 정확 일치)에 있을 때만 허용한다. `Sec-Fetch-Site`는 보지 않는다. 웹과 API가 다른 호스트나 등록 가능한 도메인이어도(`same-site`, `cross-site`) 허용 목록의 출처라면 통과한다.
+2. `Origin: null`은 거부한다.
+3. `Origin`이 없으면 `Sec-Fetch-Site: same-origin`일 때만 허용한다. `same-site`, `cross-site`, `none`은 거부한다.
+4. 두 헤더가 모두 없으면 거부한다(fail-closed).
+
+거부는 `403 ORIGIN_REJECTED`다. 브라우저는 이 경로로 가는 `fetch` POST에 `Origin`을 붙이고, 개발·미리보기 프록시(`vite`의 `/api`)는 헤더를 그대로 전달하므로 웹 클라이언트는 `CORS_ORIGINS`에 웹 주소만 있으면 통과한다. `http://localhost:5173`만 허용 목록에 있으면 `http://127.0.0.1:5173`에서 온 요청은 거부된다. 브라우저가 아닌 클라이언트(curl, 스크립트)가 이 두 경로를 부르려면 허용된 `Origin` 헤더를 직접 보내야 한다.
+
+## 로그인 응답 시간 (D2)
+
+없는 사용자명으로 로그인해도 고정 더미 해시에 대해 같은 argon2 검증을 한 번 실행하므로, 존재 여부가 응답 시간으로 드러나지 않는다. 같은 동시성 상한(2건 FIFO)과 `username:IP`·계정별 실패 제한이 그대로 적용된다. 가입 API의 `409 USERNAME_TAKEN`으로 사용자명 존재가 드러나는 것은 기획상 감수한다.
 
 ## 제한값
 
