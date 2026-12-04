@@ -1,21 +1,34 @@
 import { useActionState, useState, type ReactElement } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { useAuth } from "../hooks/AuthContext";
 import { PasswordInput, ThemeToggle } from "../components/Inputs";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { errorCode, errorMessage, messageForCode } from "../errorMessages";
+import {
+  passwordProblem,
+  passwordRules,
+  usernameProblem,
+  usernameRules,
+} from "../authValidation";
 
 type FormState = { error: string | null };
 const initialState: FormState = { error: null };
 
+// F8: sign-in and sign-up have their own URLs, so password managers can tell the two intents
+// apart; the tabs below switch between them.
 export default function LoginPage(): ReactElement {
   const { login, register } = useAuth();
-  const [mode, setMode] = useState<"login" | "register">("login");
   const navigate = useNavigate();
-  useDocumentTitle("로그인");
+  const mode = useLocation().pathname === "/signup" ? "register" : "login";
+  const signingUp = mode === "register";
+  useDocumentTitle(signingUp ? "회원가입" : "로그인");
   const headingRef = useFocusOnMount<HTMLHeadingElement>();
   const expired = useSearchParams()[0].get("reason") === "expired";
+  // F6: what has been typed, for checking while typing. The inputs themselves stay uncontrolled
+  // (the form action reads FormData); a form reset clears this copy too.
+  const [typed, setTyped] = useState({ username: "", password: "" });
+  const [left, setLeft] = useState({ username: false, password: false });
   const [state, action, pending] = useActionState(
     async (_previous: FormState, formData: FormData): Promise<FormState> => {
       const username = String(formData.get("username") ?? "");
@@ -42,6 +55,23 @@ export default function LoginPage(): ReactElement {
     initialState,
   );
 
+  const usernameIssue = signingUp
+    ? usernameProblem(typed.username, left.username)
+    : null;
+  const passwordIssue = signingUp
+    ? passwordProblem(typed.password, left.password)
+    : null;
+  // The rule hint is always part of the field's description; a live problem and a failed
+  // submission join it.
+  const describedBy = (
+    hint: string | null,
+    problem: string | null,
+    problemId: string,
+  ): string | undefined =>
+    [hint, problem ? problemId : null, state.error ? "auth-error" : null]
+      .filter(Boolean)
+      .join(" ") || undefined;
+
   return (
     <main className="auth-layout">
       <section className="auth-card">
@@ -57,12 +87,12 @@ export default function LoginPage(): ReactElement {
         <div className="auth-intro">
           <span className="eyebrow">MESSAGE, BETTER</span>
           <h1 ref={headingRef} tabIndex={-1}>
-            {mode === "login" ? "다시 만나 반가워요" : "함께 대화해요"}
+            {signingUp ? "함께 대화해요" : "다시 만나 반가워요"}
           </h1>
           <p>
-            {mode === "login"
-              ? "로그인하고 이어서 대화를 나눠보세요."
-              : "계정을 만들고 대화방에 참여해 보세요."}
+            {signingUp
+              ? "계정을 만들고 대화방에 참여해 보세요."
+              : "로그인하고 이어서 대화를 나눠보세요."}
           </p>
         </div>
         {expired && (
@@ -74,21 +104,44 @@ export default function LoginPage(): ReactElement {
           <button
             type="button"
             role="tab"
-            aria-selected={mode === "login"}
-            onClick={() => setMode("login")}
+            aria-selected={!signingUp}
+            onClick={() => navigate("/login", { replace: true })}
           >
             로그인
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={mode === "register"}
-            onClick={() => setMode("register")}
+            aria-selected={signingUp}
+            onClick={() => navigate("/signup", { replace: true })}
           >
             회원가입
           </button>
         </div>
-        <form action={action} className="auth-form">
+        <form
+          action={action}
+          className="auth-form"
+          onSubmit={(event) => {
+            // Rules the browser's own checks miss (a name of blanks or with other characters)
+            // stop the submission here, so the form is not reset and nothing is lost.
+            if (!signingUp) return;
+            const data = new FormData(event.currentTarget);
+            const username = String(data.get("username") ?? "");
+            const password = String(data.get("password") ?? "");
+            if (
+              !usernameProblem(username, true) &&
+              !passwordProblem(password, true)
+            )
+              return;
+            event.preventDefault();
+            setTyped({ username, password });
+            setLeft({ username: true, password: true });
+          }}
+          onReset={() => {
+            setTyped({ username: "", password: "" });
+            setLeft({ username: false, password: false });
+          }}
+        >
           {state.error && (
             <p className="form-error" role="alert">
               {state.error}
@@ -99,14 +152,34 @@ export default function LoginPage(): ReactElement {
             id="username"
             name="username"
             type="text"
-            minLength={3}
+            minLength={usernameRules.min}
+            maxLength={signingUp ? usernameRules.max : undefined}
             autoComplete="username"
             autoCapitalize="none"
             spellCheck={false}
             required
-            aria-invalid={state.error ? true : undefined}
-            aria-describedby={state.error ? "auth-error" : undefined}
+            onChange={(event) =>
+              setTyped((value) => ({ ...value, username: event.target.value }))
+            }
+            onBlur={() => setLeft((value) => ({ ...value, username: true }))}
+            aria-invalid={state.error || usernameIssue ? true : undefined}
+            aria-describedby={describedBy(
+              signingUp ? "username-hint" : null,
+              usernameIssue,
+              "username-problem",
+            )}
           />
+          {signingUp && (
+            <p className="field-hint" id="username-hint">
+              {usernameRules.min}~{usernameRules.max}자 · 영문, 숫자, _, - 사용
+              가능
+            </p>
+          )}
+          {usernameIssue && (
+            <p className="field-error" id="username-problem">
+              {usernameIssue}
+            </p>
+          )}
           {state.error && (
             <span className="sr-only" id="auth-error">
               {state.error}
@@ -116,14 +189,31 @@ export default function LoginPage(): ReactElement {
           <PasswordInput
             id="password"
             name="password"
-            minLength={12}
+            minLength={passwordRules.min}
+            maxLength={signingUp ? passwordRules.max : undefined}
+            autoComplete={signingUp ? "new-password" : "current-password"}
             required
-            aria-invalid={state.error ? true : undefined}
-            aria-describedby={state.error ? "auth-error" : undefined}
+            onChange={(event) =>
+              setTyped((value) => ({ ...value, password: event.target.value }))
+            }
+            onBlur={() => setLeft((value) => ({ ...value, password: true }))}
+            aria-invalid={state.error || passwordIssue ? true : undefined}
+            aria-describedby={describedBy(
+              "password-hint",
+              passwordIssue,
+              "password-problem",
+            )}
           />
-          <p className="field-hint">최소 12자 · 영문, 숫자, 기호 사용 가능</p>
+          <p className="field-hint" id="password-hint">
+            최소 {passwordRules.min}자 · 영문, 숫자, 기호 사용 가능
+          </p>
+          {passwordIssue && (
+            <p className="field-error" id="password-problem">
+              {passwordIssue}
+            </p>
+          )}
           <button className="primary-button" type="submit" disabled={pending}>
-            {pending ? "처리 중…" : mode === "login" ? "로그인" : "계정 만들기"}
+            {pending ? "처리 중…" : signingUp ? "계정 만들기" : "로그인"}
             <span aria-hidden="true">→</span>
           </button>
         </form>

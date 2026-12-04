@@ -30,6 +30,8 @@ const hub = vi.hoisted(() => ({
   leaveDelete: vi.fn(),
   readPut: vi.fn(),
   messagesGet: vi.fn(),
+  // The list's "scrolled to the top" callback; tests call it to load an older page.
+  startReached: null as null | (() => void),
 }));
 
 vi.mock("../hooks/AuthContext", () => ({
@@ -91,16 +93,21 @@ vi.mock("react-virtuoso", () => ({
   Virtuoso: ({
     data,
     itemContent,
+    startReached,
   }: {
     data: unknown[];
     itemContent: (index: number, item: unknown) => React.ReactNode;
-  }) => (
-    <div>
-      {data.map((item, index) => (
-        <div key={index}>{itemContent(index, item)}</div>
-      ))}
-    </div>
-  ),
+    startReached?: () => void;
+  }) => {
+    hub.startReached = startReached ?? null;
+    return (
+      <div>
+        {data.map((item, index) => (
+          <div key={index}>{itemContent(index, item)}</div>
+        ))}
+      </div>
+    );
+  },
 }));
 
 // C1: the room screen now reads one room (GET /api/rooms/:id), not the whole list.
@@ -531,5 +538,72 @@ describe("RoomPage message flow (B1)", () => {
     );
     for (const seq of [3, 4, 103, 104, 603])
       expect(textCount(`메시지 ${seq}`)).toBe(1);
+  });
+
+  // F4: dividers and grouping are part of the message rows, so loading an older page redraws the
+  // previously oldest message (its divider and sender label move up) without changing row counts.
+  it("draws date dividers and groups a sender's run, and redraws the seam when older history loads", async () => {
+    const day = (date: number, hour: number, minute: number): string =>
+      new Date(2026, 10, date, hour, minute).toISOString();
+    const stored = (
+      seq: number,
+      sender: "bob" | "carol",
+      createdAt: string,
+    ): ChatMessage =>
+      row(seq, {
+        createdAt,
+        senderId: sender === "bob" ? "user-2" : "user-3",
+        sender: {
+          id: sender === "bob" ? "user-2" : "user-3",
+          username: sender,
+        },
+      });
+    const newest = [
+      stored(12, "bob", day(25, 10, 2)),
+      stored(13, "bob", day(25, 10, 3)),
+      stored(14, "carol", day(25, 10, 4)),
+    ];
+    const older = [
+      stored(9, "bob", day(24, 23, 59)),
+      stored(10, "bob", day(25, 10, 0)),
+      stored(11, "bob", day(25, 10, 1)),
+    ];
+    hub.currentReady = [{ roomId: room.id, lastSeq: 14 }];
+    hub.messagesGet.mockImplementation(
+      async ({ query }: { query: { cursor?: string; limit?: string } }) => ({
+        ok: true,
+        json: async () =>
+          query.limit !== undefined
+            ? { messages: [], hasMore: false }
+            : query.cursor
+              ? { messages: [...older].reverse(), nextCursor: null }
+              : { messages: [...newest].reverse(), nextCursor: "older" },
+      }),
+    );
+    const dividers = (): string[] =>
+      [...document.querySelectorAll(".date-divider")].map(
+        (node) => node.textContent ?? "",
+      );
+    const authors = (): string[] =>
+      [...document.querySelectorAll(".message-author")].map(
+        (node) => node.textContent ?? "",
+      );
+
+    renderRoom();
+    await screen.findByText("메시지 14");
+    expect(dividers()).toEqual(["2026년 11월 25일 (수)"]);
+    expect(authors()).toEqual(["bob", "carol"]);
+    expect(screen.getAllByRole("article")).toHaveLength(3);
+
+    await waitFor(() => expect(hub.startReached).not.toBeNull());
+    act(() => hub.startReached!());
+    await screen.findByText("메시지 9");
+    expect(screen.getAllByRole("article")).toHaveLength(6);
+    expect(dividers()).toEqual([
+      "2026년 11월 24일 (화)",
+      "2026년 11월 25일 (수)",
+    ]);
+    // bob opens each day; his run on the 25th is one label, and carol is a new sender.
+    expect(authors()).toEqual(["bob", "bob", "carol"]);
   });
 });

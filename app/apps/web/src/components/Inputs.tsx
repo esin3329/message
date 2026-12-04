@@ -1,9 +1,16 @@
 import { useState, type InputHTMLAttributes, type ReactElement } from "react";
 import { useTheme } from "../hooks/ThemeContext";
 
-export function PasswordInput(
-  props: Omit<InputHTMLAttributes<HTMLInputElement>, "type">,
-): ReactElement {
+// F8: tells browsers and password managers whether this field takes the saved password
+// ("current-password": sign in) or a new one to suggest and store ("new-password": sign up).
+export type PasswordAutoComplete = "current-password" | "new-password";
+
+export function PasswordInput({
+  autoComplete = "current-password",
+  ...props
+}: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "autoComplete"> & {
+  autoComplete?: PasswordAutoComplete;
+}): ReactElement {
   const [visible, setVisible] = useState(false);
   const inputId = props.id ?? "password";
   return (
@@ -12,7 +19,7 @@ export function PasswordInput(
         {...props}
         id={inputId}
         type={visible ? "text" : "password"}
-        autoComplete="current-password"
+        autoComplete={autoComplete}
         spellCheck={false}
         autoCapitalize="none"
       />

@@ -28,6 +28,7 @@ import { useLoadMoreSentinel } from "../hooks/useLoadMoreSentinel";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
+import { layoutMessages, type MessageLayout } from "../messageLayout";
 import { RoomSeqSync, type SyncBoundary } from "../messageSync";
 import { ApiRequestError, errorMessage, requestError } from "../errorMessages";
 import {
@@ -62,6 +63,8 @@ type MessageRow =
       kind: "message";
       message: ChatMessage;
       delivery?: MessageDelivery;
+      // F4: date divider / run continuation, derived from the neighbouring rows.
+      layout?: MessageLayout | null;
     }
   | { key: string; kind: "boundary"; boundary: SyncBoundary }
   | { key: string; kind: "unread" };
@@ -260,7 +263,11 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       if (index >= 0)
         marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
-    return marked;
+    // F4: dividers and grouping come last, after every marker is in place: a marker ends a run.
+    const layouts = layoutMessages(marked);
+    return marked.map((row, index) =>
+      row.kind === "message" ? { ...row, layout: layouts[index] } : row,
+    );
   }, [
     messages,
     queue.items,
@@ -788,6 +795,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
                       message={row.message}
                       own={row.message.senderId === user.id}
                       delivery={row.delivery}
+                      layout={row.layout}
                     />
                   )
                 }

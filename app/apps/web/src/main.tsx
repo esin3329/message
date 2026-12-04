@@ -43,7 +43,10 @@ function App() {
               fallback={<LoadingScreen message="화면을 불러오는 중…" />}
             >
               <Routes>
-                <Route path="/login" element={<LoginRoute />} />
+                <Route element={<LoginRoute />}>
+                  <Route path="/login" />
+                  <Route path="/signup" />
+                </Route>
                 <Route
                   path="/rooms"
                   element={

@@ -1,4 +1,11 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -185,5 +192,76 @@ describe("방 목록 (F3, F5)", () => {
     expect(firstRoom().textContent).toContain("bob: 새 소식");
     expect(screen.getByLabelText("안 읽은 메시지 1건")).toBeTruthy();
     expect(hub.roomsGet.mock.calls.length).toBe(callsBefore);
+  });
+
+  // F6
+  describe("가입 직후 온보딩", () => {
+    it("가입한 방이 없으면 활동 순 상위 3개 추천 방과 새 방 만들기 안내를 보인다", async () => {
+      mine = [];
+      discover = ["a", "b", "c", "d"].map((id) => entry(id));
+      renderList();
+      const panel = await screen.findByRole("region", {
+        name: "첫 대화를 시작해 볼까요?",
+      });
+      const links = within(panel).getAllByRole("link");
+      expect(links.map((link) => link.textContent)).toEqual([
+        "방 a2명 참여",
+        "방 b2명 참여",
+        "방 c2명 참여",
+      ]);
+      expect(
+        within(panel).getByRole("heading", { name: "새 방 만들기" }),
+      ).toBeTruthy();
+      // The browse list below keeps its own rows (e2e finds rooms through .room-row).
+      expect(document.querySelectorAll(".room-row")).toHaveLength(4);
+      expect(panel.querySelector(".room-row")).toBeNull();
+    });
+
+    it("방 이름 입력 안내 버튼이 방 이름 입력란으로 포커스를 옮긴다", async () => {
+      mine = [];
+      renderList();
+      await userEvent
+        .setup()
+        .click(
+          await screen.findByRole("button", { name: "방 이름 정하러 가기" }),
+        );
+      expect(document.activeElement).toBe(
+        screen.getByLabelText("새 대화방 이름"),
+      );
+    });
+
+    it("추천할 방이 없어도 새 방 만들기 안내는 남는다", async () => {
+      mine = [];
+      discover = [];
+      renderList();
+      expect(await screen.findByText(/아직 둘러볼 방이 없어요/)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "방 이름 정하러 가기" }),
+      ).toBeTruthy();
+    });
+
+    it("이미 방에 가입했으면 보이지 않는다", async () => {
+      renderList();
+      await screen.findByRole("link", { name: /방 mine-1/ });
+      expect(
+        screen.queryByRole("region", { name: "첫 대화를 시작해 볼까요?" }),
+      ).toBeNull();
+    });
+
+    it("내 방 목록을 불러오지 못했을 때는 신규 사용자로 오인해 보이지 않는다", async () => {
+      hub.roomsGet.mockImplementation(async ({ query }) =>
+        query.scope === "mine"
+          ? { ok: false, status: 503, json: async () => ({}) }
+          : {
+              ok: true,
+              json: async () => ({ rooms: discover, nextCursor: null }),
+            },
+      );
+      renderList();
+      await screen.findByRole("button", { name: "다시 시도" });
+      expect(
+        screen.queryByRole("region", { name: "첫 대화를 시작해 볼까요?" }),
+      ).toBeNull();
+    });
   });
 });
