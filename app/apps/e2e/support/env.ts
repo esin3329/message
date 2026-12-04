@@ -10,9 +10,9 @@ export type Account = { username: string; password: string };
 // Sign-ups are limited per IP (D1: 5 per hour) and a username may log in 5 times per minute, so
 // the run registers a fixed set once and every spec file owns accounts of its own:
 //   alice, bob  messaging.spec.ts (one login each for the file), two-browsers.spec.ts
-//   carol       auth-tabs.spec.ts, auth-expiry.spec.ts
+//   carol       auth-tabs.spec.ts, auth-expiry.spec.ts, realtime-list.spec.ts
 //   dave        auth-recovery.spec.ts
-//   erin        accessibility.spec.ts, composer.spec.ts, security.spec.ts
+//   erin        accessibility.spec.ts, composer.spec.ts, security.spec.ts, realtime-list.spec.ts
 // Count the logins an account makes in a run (UI or REST) and keep them at four or fewer, since
 // D1 allows five per minute and the whole run can fit into one minute.
 export const accountNames = ["alice", "bob", "carol", "dave", "erin"] as const;

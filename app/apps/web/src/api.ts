@@ -2,12 +2,13 @@ import type { AppType } from "@repo/api/app-type";
 import { hc } from "hono/client";
 import { apiOrigin } from "./apiOrigin";
 import { authSession } from "./authSession";
+import { ApiRequestError } from "./errorMessages";
 
 // Thrown when a request got 401 and the token could not be refreshed for a reason that may pass
 // (network, timeout, 5xx, 429). The session stays; the caller may simply try again later.
-export class RefreshUnavailableError extends Error {
+export class RefreshUnavailableError extends ApiRequestError {
   constructor() {
-    super("로그인 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요");
+    super("REFRESH_UNAVAILABLE", 0);
     this.name = "RefreshUnavailableError";
   }
 }

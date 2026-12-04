@@ -22,13 +22,33 @@ export type SessionReady = { rooms: RoomHead[] };
 // B3: answered after the new token was verified against the stored session; `expiresAt` is the
 // ISO expiry of the new access token. Any failure is an error ack followed by a disconnect.
 export type AuthRefreshResult = { expiresAt: string };
-// C3: room lifecycle notifications sent to `conversation:<roomId>`.
+// C3: room lifecycle notifications. F3: `room:created`/`room:updated`/`room:deleted` carry public
+// metadata only and reach every validated socket so every room list can follow along.
+export type RoomCreated = {
+  roomId: string;
+  name: string;
+  createdAt: string;
+  createdById: string;
+};
 export type RoomUpdated = { roomId: string; name: string };
 export type RoomDeleted = { roomId: string };
 export type MemberChanged = {
   roomId: string;
-  userId: string;
+  // Present for the room's members only; everyone else gets the count without who changed (F3).
+  userId?: string;
   memberCount: number;
+};
+// F3: a message was stored. Members get `lastMessage` (text capped at 80 characters); everyone
+// else gets `lastMessage: null`, so message text never leaves the room's membership.
+export type RoomActivity = {
+  roomId: string;
+  lastMessageAt: string;
+  senderId: string;
+  lastMessage: {
+    text: string;
+    sender: { id: string; username: string };
+    createdAt: string;
+  } | null;
 };
 
 export type Ack<T> =
@@ -50,7 +70,9 @@ export type ServerToClientEvents = {
   // B2/E1: sent when setup finished, in the same synchronous step that left the `pending`
   // room. The client starts syncing against these heads only after it arrives.
   "session:ready": (ready: SessionReady) => void;
-  // C3: room lifecycle notifications.
+  // C3/F3: room lifecycle and list notifications.
+  "room:created": (created: RoomCreated) => void;
+  "room:activity": (activity: RoomActivity) => void;
   "room:updated": (update: RoomUpdated) => void;
   "room:deleted": (update: RoomDeleted) => void;
   "member:joined": (change: MemberChanged) => void;

@@ -10,6 +10,11 @@ import {
 import { allowedOrigins } from "../lib/constants.js";
 import { messageSendLimiter } from "../lib/rateLimit.js";
 import {
+  conversationRoom,
+  pendingRoom,
+  revokedRoom,
+} from "./broadcast.js";
+import {
   ClientIdConflictError,
   listRoomHeads,
   saveMessage,
@@ -52,12 +57,12 @@ class AuthRefreshRejectedError extends Error {}
 // E1: exclusion rooms replace the per-recipient checks the broadcast used to do. All three are
 // maintained synchronously by the in-memory adapter. An async adapter such as Redis needs
 // the H1 redesign to preserve this boundary.
-const pendingRoom = "pending";
-const revokedRoom = "revoked";
 // A socket sits in `exp:<ceil(expiresAt / 10s)>`. Every bucket whose start time has passed is
 // excluded, so a socket stops receiving up to 10s before its actual expiry (the safe direction)
 // and never receives anything after it, even if the disconnect timer is late.
 const expiryBucketMs = 10_000;
+// F3: same cap as the room list preview (`RoomEntry.lastMessage`).
+const lastMessagePreviewLength = 80;
 const expiryRoom = (bucket: number): string => `exp:${bucket}`;
 
 export type RealtimeServer = Server<
@@ -537,9 +542,30 @@ export function attachSocketServer(
     for (const bucket of activeBuckets.keys())
       if ((bucket - 1) * expiryBucketMs <= now)
         expiredBuckets.push(expiryRoom(bucket));
-    io.to(`conversation:${roomId}`)
-      .except([pendingRoom, revokedRoom, ...expiredBuckets])
-      .emit("message:new", result);
+    const conversation = conversationRoom(roomId);
+    const excluded = [pendingRoom, revokedRoom, ...expiredBuckets];
+    io.to(conversation).except(excluded).emit("message:new", result);
+    // F3: list activity. Members get the preview; everyone else only learns that the room is
+    // active, so the text stays inside the membership.
+    const activity = {
+      roomId,
+      lastMessageAt: result.createdAt,
+      senderId: result.senderId,
+    };
+    io.to(conversation)
+      .except(excluded)
+      .emit("room:activity", {
+        ...activity,
+        lastMessage: {
+          text: [...result.text].slice(0, lastMessagePreviewLength).join(""),
+          sender: result.sender,
+          createdAt: result.createdAt,
+        },
+      });
+    io.except([conversation, ...excluded]).emit("room:activity", {
+      ...activity,
+      lastMessage: null,
+    });
   }
 
   return io;

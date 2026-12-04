@@ -27,8 +27,8 @@ const controls = new WeakMap<Page, SocketControl>();
 
 /**
  * Observes (and can disturb) the page's Socket.IO WebSocket. Must run before the first
- * navigation. Everything is forwarded untouched unless a test asks otherwise. The app shows no
- * connection indicator, so this is also how scenarios know that a socket is really open.
+ * navigation. Everything is forwarded untouched unless a test asks otherwise. Scenarios also use
+ * it to know that a socket is really open, independent of the room screen's connection banner (F2).
  */
 export async function trackRealtime(page: Page): Promise<SocketControl> {
   const open = new Set<WebSocketRoute>();

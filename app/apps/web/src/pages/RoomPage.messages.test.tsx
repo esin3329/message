@@ -80,6 +80,11 @@ vi.mock("../socket", () => ({
   onRoomUpdated: () => () => {},
   onRoomDeleted: () => () => {},
   onMemberChanged: () => () => {},
+  onRoomCreated: () => () => {},
+  onRoomActivity: () => () => {},
+  subscribeConnectionState: () => () => {},
+  getConnectionState: () => "connected",
+  useConnectionState: () => "connected",
 }));
 // Virtuoso renders nothing in jsdom (no layout); a plain list keeps the rows observable.
 vi.mock("react-virtuoso", () => ({

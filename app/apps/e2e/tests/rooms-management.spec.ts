@@ -2,6 +2,7 @@ import { expect, newSession, test, type Session } from "../support/fixtures.js";
 import {
   backToRoomList,
   createRoom,
+  joinRoom,
   openRoomFromList,
   roomHeading,
   sendMessage,
@@ -36,12 +37,7 @@ test("소유자가 방 이름을 바꾸면 실시간으로 반영되고, 나가�
   await alice.page.goto("/rooms");
   await createRoom(alice.page, roomName);
   await bob.page.goto("/rooms");
-  await bob.page
-    .locator(".room-row")
-    .filter({ hasText: roomName })
-    .getByRole("button", { name: "참여하기" })
-    .click();
-  await expect(roomHeading(bob.page, roomName)).toBeVisible();
+  await joinRoom(bob.page, roomName);
 
   // The owner renames; the other tab sees the new name without reloading.
   await alice.page.getByRole("button", { name: "이름 변경" }).click();
@@ -50,14 +46,16 @@ test("소유자가 방 이름을 바꾸면 실시간으로 반영되고, 나가�
   await expect(roomHeading(alice.page, renamed)).toBeVisible();
   await expect(roomHeading(bob.page, renamed)).toBeVisible();
 
-  // A member leaves; their list offers "참여하기" again, the owner keeps the room.
+  // A member leaves; the room is back in their browse section (one click away from the join
+  // panel), the owner keeps the room.
   await bob.page.getByRole("button", { name: "나가기" }).click();
   await expect(bob.page).toHaveURL(/\/rooms$/);
   await expect(
     bob.page
+      .locator("section")
+      .filter({ has: bob.page.getByRole("heading", { name: "둘러보기" }) })
       .locator(".room-row")
-      .filter({ hasText: renamed })
-      .getByRole("button", { name: "참여하기" }),
+      .filter({ hasText: renamed }),
   ).toBeVisible();
   await expect(roomHeading(alice.page, renamed)).toBeVisible();
 
@@ -78,12 +76,7 @@ test("읽지 않은 방은 내 방에 배지로 표시되고, 방에서 바닥�
   await alice.page.goto("/rooms");
   await createRoom(alice.page, roomName);
   await bob.page.goto("/rooms");
-  await bob.page
-    .locator(".room-row")
-    .filter({ hasText: roomName })
-    .getByRole("button", { name: "참여하기" })
-    .click();
-  await expect(roomHeading(bob.page, roomName)).toBeVisible();
+  await joinRoom(bob.page, roomName);
 
   // Bob reads the room to the bottom; the read position is what the divider anchors on later.
   const readMarked = bob.page.waitForResponse(

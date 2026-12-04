@@ -18,7 +18,33 @@ import {
   renameRoom,
 } from "../services/room.service.js";
 
-import type { MemberChanged, RoomDeleted, RoomUpdated } from "../ws/events.js";
+import type { Server } from "socket.io";
+import { conversationRoom, emitPublic } from "../ws/broadcast.js";
+import type {
+  MemberChanged,
+  RoomCreated,
+  RoomDeleted,
+  RoomUpdated,
+} from "../ws/events.js";
+
+// C3/F3: members get who joined or left; every other socket only gets the new head count, so the
+// public room list stays accurate without exposing membership.
+function emitMemberChange(
+  io: Server,
+  event: "member:joined" | "member:left",
+  roomId: string,
+  userId: string,
+  memberCount: number,
+): void {
+  io.to(conversationRoom(roomId)).emit(event, {
+    roomId,
+    userId,
+    memberCount,
+  } satisfies MemberChanged);
+  emitPublic(io, event, { roomId, memberCount } satisfies MemberChanged, [
+    conversationRoom(roomId),
+  ]);
+}
 
 const roomNameSchema = z.object({ name: z.string().trim().min(1).max(80) });
 const readMarkSchema = z.object({
@@ -122,9 +148,17 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
   .post("/", roomName, roomCreateLimit, async (c) => {
     const userId = c.get("userId");
     const room = await createRoom(userId, c.req.valid("json").name.trim());
-    getRealtimeServer()
-      ?.in(`user:${userId}`)
-      .socketsJoin(`conversation:${room.id}`);
+    const io = getRealtimeServer();
+    if (io) {
+      io.in(`user:${userId}`).socketsJoin(conversationRoom(room.id));
+      // F3: new rooms are public listings; every signed-in user's list can pick them up.
+      emitPublic(io, "room:created", {
+        roomId: room.id,
+        name: room.name,
+        createdAt: room.createdAt.toISOString(),
+        createdById: userId,
+      } satisfies RoomCreated);
+    }
     return c.json(room, 201);
   })
   // C1: one room for the room screen, instead of the whole list.
@@ -135,15 +169,17 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
     const membership = await joinRoom(c.get("userId"), c.req.valid("param").id);
     const io = getRealtimeServer();
     io?.in(`user:${c.get("userId")}`).socketsJoin(
-      `conversation:${membership.roomId}`,
+      conversationRoom(membership.roomId),
     );
     // C3: the room learns about a first join only; re-joins are idempotent.
-    if (membership.joined)
-      io?.to(`conversation:${membership.roomId}`).emit("member:joined", {
-        roomId: membership.roomId,
-        userId: membership.userId,
-        memberCount: membership.memberCount,
-      } satisfies MemberChanged);
+    if (io && membership.joined)
+      emitMemberChange(
+        io,
+        "member:joined",
+        membership.roomId,
+        membership.userId,
+        membership.memberCount,
+      );
     return c.json(membership, 201);
   })
   // C3: self-leave. The caller's sockets drop the conversation room and the room is told.
@@ -153,39 +189,38 @@ const rooms = new Hono<{ Variables: AuthVariables }>()
     const memberCount = await leaveRoom(userId, roomId);
     if (memberCount !== null) {
       const io = getRealtimeServer();
-      io?.to(`conversation:${roomId}`).emit("member:left", {
-        roomId,
-        userId,
-        memberCount,
-      } satisfies MemberChanged);
-      io?.in(`user:${userId}`).socketsLeave(`conversation:${roomId}`);
+      if (io) {
+        emitMemberChange(io, "member:left", roomId, userId, memberCount);
+        io.in(`user:${userId}`).socketsLeave(conversationRoom(roomId));
+      }
     }
     return c.body(null, 204);
   })
-  // C3: owner-only rename.
+  // C3: owner-only rename. F3: the name is public, so every list hears it.
   .patch("/:id", roomParams, roomName, async (c) => {
     const room = await renameRoom(
       c.get("userId"),
       c.req.valid("param").id,
       c.req.valid("json").name.trim(),
     );
-    getRealtimeServer()
-      ?.to(`conversation:${room.id}`)
-      .emit("room:updated", {
+    const io = getRealtimeServer();
+    if (io)
+      emitPublic(io, "room:updated", {
         roomId: room.id,
         name: room.name,
       } satisfies RoomUpdated);
     return c.json(room);
   })
-  // C3: owner-only soft delete. Everyone's sockets drop the room after the notice.
+  // C3: owner-only soft delete. Everyone's sockets drop the room after the notice. F3: every
+  // list drops the room, not only its members.
   .delete("/:id", roomParams, async (c) => {
     const roomId = c.req.valid("param").id;
     await deleteRoom(c.get("userId"), roomId);
     const io = getRealtimeServer();
-    io?.to(`conversation:${roomId}`).emit("room:deleted", {
-      roomId,
-    } satisfies RoomDeleted);
-    io?.in(`conversation:${roomId}`).socketsLeave(`conversation:${roomId}`);
+    if (io) {
+      emitPublic(io, "room:deleted", { roomId } satisfies RoomDeleted);
+      io.in(conversationRoom(roomId)).socketsLeave(conversationRoom(roomId));
+    }
     return c.body(null, 204);
   })
   // C4: advance the caller's read position (monotonic).

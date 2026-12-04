@@ -39,15 +39,15 @@ export function roomIdOf(page: Page): string {
   return id;
 }
 
-/** Joins a room listed on /rooms ("참여하기") and waits for the chat view. */
+/**
+ * Joins a room listed on /rooms: the list row is the only way in (F3), it leads to the room
+ * screen's join panel, whose button joins. Waits for the chat view.
+ */
 export async function joinRoom(page: Page, name: string): Promise<void> {
-  await page
-    .locator(".room-row")
-    .filter({ hasText: name })
-    .getByRole("button", { name: "참여하기" })
-    .click();
+  await clickOpenRoom(page, name);
   await expect(page).toHaveURL(/\/rooms\/[^/]+$/);
   await expect(roomHeading(page, name)).toBeVisible();
+  await page.getByRole("button", { name: "대화방 참여하기" }).click();
   await expect(page.getByLabel(composerLabel)).toBeVisible();
 }
 

@@ -50,6 +50,11 @@ vi.mock("../socket", () => ({
   onRoomUpdated: () => () => {},
   onRoomDeleted: () => () => {},
   onMemberChanged: () => () => {},
+  onRoomCreated: () => () => {},
+  onRoomActivity: () => () => {},
+  subscribeConnectionState: () => () => {},
+  getConnectionState: () => "connected",
+  useConnectionState: () => "connected",
 }));
 
 const roomDetail = {
