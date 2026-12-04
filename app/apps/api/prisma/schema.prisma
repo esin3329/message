@@ -80,15 +80,17 @@ model RoomMember {
 model Message {
   id        String   @id @default(cuid())
   roomId    String
-  senderId  String
+  // C5: null once the author's account is deleted; the message stays in the room.
+  senderId  String?
   text      String
   // B1: per-room, gap-free order assigned in the save transaction (existing rows backfilled).
   seq       Int      @default(0)
   createdAt DateTime @default(now())
   room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
-  sender    User     @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  sender    User?    @relation(fields: [senderId], references: [id], onDelete: SetNull)
   @@unique([roomId, seq])
   @@index([roomId, createdAt, id])
+  @@index([senderId])
 }
 
 // B1: idempotency keys live outside Message so the table can stay unpartitioned. Rows older than
