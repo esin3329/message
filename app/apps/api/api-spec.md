@@ -51,6 +51,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `INVALID_CREDENTIALS`    | 401                    | 로그인 실패                                                                          | 입력 수정                                                 |
 | `INVALID_SESSION`        | 401(refresh), 소켓 ack | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료·폐기, 재인증 토큰 불일치 등 | **인증 거부**: 세션 종료, `/login?reason=expired`         |
 | `SESSION_REUSED`         | 401(refresh)           | 유예 밖 재사용, 두 단계 이전 토큰, 유예 상한 초과, 폐기된 계열                       | **인증 거부**: 세션 종료, `/login?reason=expired`         |
+| `ORIGIN_REJECTED`        | 403(refresh, logout)   | 요청 출처가 허용 목록에 없거나 판정할 수 없음(아래 "출처 검증")                      | **인증 거부**: 세션 종료, `/login?reason=expired`         |
 | `CLIENT_ID_CONFLICT`     | 소켓 ack               | 같은 `clientId`가 이미 다른 방·다른 내용으로 저장되어 있음                           | 자동 재시도 없이 실패로 두고, 새 `clientId`로 다시 보내기 |
 | `PAYLOAD_TOO_LARGE`      | 413                    | `/api/csp-report` 본문이 16KB 초과                                                   | -                                                         |
 | `UNSUPPORTED_MEDIA_TYPE` | 415                    | `/api/csp-report`의 지원하지 않는 Content-Type                                       | -                                                         |
@@ -65,6 +66,34 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 클라이언트는 `error.code`로 분기하고 `error.message`는 서버 로그와 디버깅용으로만 쓴다. 화면에 보이는 문구는 클라이언트가 코드마다 한국어로 따로 정한다(`errorMessages.ts`). 네트워크 오류(`fetch`의 `TypeError`)와 타임아웃은 코드가 없으므로 클라이언트가 `NETWORK_ERROR`·`TIMEOUT`으로 구분해 안내한다. 방 참여 실패는 현재 화면에서 `role="alert"`로 알리고, 이력 조회 오류는 "다시 시도"를 제공한다.
 
 refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVALID_SESSION`, `SESSION_REUSED`, `ORIGIN_REJECTED`)은 **인증 거부**로 세션을 끝낸다. 네트워크 오류, 타임아웃(8초), `5xx`, `429`는 **재시도 가능**으로 로그인 상태를 유지하고 0.5·2·4·8·16·32초(±20% 지터, 첫 요청 시각 + 115초 안에서 종료) 간격으로 다시 시도한다. 그래도 실패하면 현재 화면 위 재로그인 대화상자를 띄우며 보낼 큐와 입력 내용은 유지한다.
+
+## 출처 검증 (D3)
+
+쿠키를 읽는 `POST /api/auth/refresh`와 `POST /api/auth/logout`은 `SameSite=Strict`에 더해 요청 헤더로 출처를 확인한다. 검사는 속도 제한보다 먼저 실행되어, 거부된 요청은 세션도 refresh 예산도 건드리지 않는다. `login`, `register`와 Bearer로 인증하는 경로에는 적용하지 않는다. 판정은 위에서부터 처음 맞는 규칙 하나로 끝난다.
+
+1. `Origin`이 있고 `null`이 아니면 `CORS_ORIGINS`(스킴·호스트·포트 정확 일치)에 있을 때만 허용한다. `Sec-Fetch-Site`는 보지 않는다. 이 규칙은 **요청을 처리해도 되는 출처인지**만 가리며, 그 출처에서 브라우저가 쿠키를 실어 보내 주는지는 아래 "쿠키 인증 지원 범위"가 따로 정한다.
+2. `Origin: null`은 거부한다.
+3. `Origin`이 없으면 `Sec-Fetch-Site: same-origin`일 때만 허용한다. `same-site`, `cross-site`, `none`은 거부한다.
+4. 두 헤더가 모두 없으면 거부한다(fail-closed).
+
+거부는 `403 ORIGIN_REJECTED`다. 브라우저는 이 경로로 가는 `fetch` POST에 `Origin`을 붙이고, 개발·미리보기 프록시(`vite`의 `/api`)는 헤더를 그대로 전달한다. `http://localhost:5173`만 허용 목록에 있으면 `http://127.0.0.1:5173`에서 온 요청은 거부된다. 브라우저가 아닌 클라이언트(curl, 스크립트)가 이 두 경로를 부르려면 허용된 `Origin` 헤더를 직접 보내야 한다.
+
+### 쿠키 인증 지원 범위
+
+출처 가드를 통과하는 것(허용 목록)과 refresh 쿠키 인증이 동작하는 것은 별개다. refresh 쿠키는 `SameSite=Strict`, `HttpOnly`, `Path=/api/auth`, `Domain` 없음(API 호스트 전용)이고 운영(`COOKIE_SECURE=true`)에서는 `Secure`다. `SameSite=Strict` 쿠키는 **same-site 요청**에만 실리므로 제품이 지원하는 구성은 아래 둘뿐이다. 쿠키 정책과 출처 가드는 두 구성 모두에서 그대로 유지하며 완화하지 않는다.
+
+| 구성                                         | 조건                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | 동작                                                                                                                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 같은 출처(리버스 프록시, 개발 `vite` 프록시) | 웹과 API가 스킴·호스트·포트까지 같은 출처로 보이고 프록시가 `/api`와 `/socket.io`를 전달한다. `VITE_API_ORIGIN`은 비운다. `CORS_ORIGINS`에는 그 웹 출처(예: `https://moa.example.com`, 개발 `http://localhost:5173`) 하나를 정확히 적는다. 운영은 HTTPS와 `COOKIE_SECURE=true`.                                                                                                                                                                                                                                                                                          | 브라우저가 `Origin: <웹 출처>`, `Sec-Fetch-Site: same-origin`과 쿠키를 보낸다. CORS 협상이 필요 없다.                                                         |
+| 출처는 다르지만 같은 사이트(분리 배포)       | 웹과 API의 **스킴이 같고** 등록 가능한 도메인이 같다(예: `https://app.example.com` ↔ `https://api.example.com`). 포트는 사이트 판정에 쓰이지 않아 개발의 `http://localhost:5173` ↔ `http://localhost:3000`도 해당한다. 웹 빌드의 `VITE_API_ORIGIN`에 API 출처를 적고(CSP `connect-src`에도 반영된다), API의 `CORS_ORIGINS`에 **웹 출처**를 정확히 적는다. 서버는 `credentials: true`로 CORS 응답하고 클라이언트는 `credentials: "include"`로 요청한다(이미 그렇게 구현됨). 운영은 양쪽 HTTPS와 `COOKIE_SECURE=true`이고, `http`와 `https`가 섞이면 같은 사이트가 아니다. | 브라우저가 `Origin: <웹 출처>`, `Sec-Fetch-Site: same-site`와 쿠키를 보낸다. `Origin`이 허용 목록에 있으므로 가드를 통과하고, 응답은 CORS 헤더로 웹이 읽는다. |
+
+**지원 범위 밖: 등록 가능한 도메인이 다른 사이트.** 웹과 API가 서로 다른 사이트(예: `https://moa.example` ↔ `https://api.other.example`, 또는 `http://127.0.0.1:5173` ↔ `http://localhost:3000`)이면 `CORS_ORIGINS`에 웹 출처를 넣어도 쿠키 인증은 지원하지 않는다. 가드는 `Origin`이 허용 목록에 있으므로 통과시키지만, 브라우저가 `SameSite=Strict` 쿠키를 cross-site 요청에 싣지 않아 `refresh`는 쿠키 없이 `401 INVALID_SESSION`이 되고 세션이 복원되지 않는다. 허용 목록은 이를 우회하는 수단이 아니며, 이 경우를 지원하려면 `SameSite=None`과 별도 CSRF 토큰이 필요한 다른 설계를 새로 정해야 한다(현재 범위 밖).
+
+임시 DB와 임의의 빈 포트에서 Chromium으로 확인했다: 같은 출처 프록시(`Sec-Fetch-Site: same-origin`)와 분리 출처(`localhost:A` ↔ `localhost:B`, `same-site`)에서는 새로고침 시 `refresh 200`, 로그아웃 `204`이고, `127.0.0.1` 웹 ↔ `localhost` API(`cross-site`, 허용 목록에는 포함)에서는 `refresh 401`(쿠키 없음)이다.
+
+## 로그인 응답 시간 (D2)
+
+없는 사용자명으로 로그인해도 고정 더미 해시에 대해 같은 argon2 검증을 한 번 실행하므로, 존재 여부가 응답 시간으로 드러나지 않는다. 같은 동시성 상한(2건 FIFO)과 `username:IP`·계정별 실패 제한이 그대로 적용된다. 가입 API의 `409 USERNAME_TAKEN`으로 사용자명 존재가 드러나는 것은 기획상 감수한다.
 
 ## 제한값
 
@@ -91,6 +120,12 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 
 - 쿼리 없음 또는 `cursor`: `{ messages (createdAt 내림차순), nextCursor }`, 30건.
 - `afterSeq`·`beforeSeq`·`limit` 중 하나라도 있으면 `{ messages (seq 오름차순), hasMore }`. `afterSeq=n`은 `n`보다 큰 가장 오래된 `limit`건, `beforeSeq=n`은 `n`보다 작은 최신 `limit`건, `limit`만 주면 최신 `limit`건. `afterSeq`와 `beforeSeq`를 함께 주거나 `cursor`와 섞으면 400 `INVALID_INPUT`. 방 멤버만 조회할 수 있다(403/404 규칙 동일).
+
+## 계정 삭제와 메시지 보존(C5)
+
+계정 삭제 엔드포인트는 아직 없다. 사용자 행이 삭제되어도 그 사용자가 쓴 메시지는 지워지지 않는다. 정책은 **대화 보존 우선**이며, `Message.senderId`는 nullable이고 `onDelete: SetNull`이다(방을 지울 때만 메시지가 함께 지워진다). 개인정보 삭제 요구는 계정 삭제 기능을 만들 때 별도로 정한다. 메시지 본문까지 지워야 하면 그 기능이 `text`를 비우는 단계를 더해야 한다.
+
+응답 계약은 그대로다. 작성자가 삭제된 메시지의 `senderId`와 `sender`는 항상 `senderId: "deleted-user"`, `sender: { id: "deleted-user", username: "탈퇴한 사용자" }`로 나간다(두 메시지 조회 형식과 `room:activity` 미리보기). `deleted-user`는 실제 사용자 ID(cuid)와 겹치지 않고 `탈퇴한 사용자`는 가입할 수 없는 이름(ASCII 한정)이므로 클라이언트는 따로 분기하지 않아도 된다. 안 읽음 수는 삭제된 작성자의 메시지도 센다. `MessageSendKey`는 사용자 행과 연결되지 않으며 7일 뒤 정리 작업이 지운다.
 
 ## Socket.IO
 

@@ -45,7 +45,10 @@ const cookieOf = (response: Response): string => {
 const refresh = (cookieValue: string): Promise<Response> =>
   app.request("/api/auth/refresh", {
     method: "POST",
-    headers: { Cookie: `refreshToken=${cookieValue}` },
+    headers: {
+      Cookie: `refreshToken=${cookieValue}`,
+      Origin: "http://localhost:5173",
+    },
   });
 
 async function newAccount(): Promise<Account> {
@@ -267,7 +270,10 @@ describe("refresh grace window (A1)", () => {
     const r2 = cookieOf(await refresh(account.cookie));
     const logout = await app.request("/api/auth/logout", {
       method: "POST",
-      headers: { Cookie: `refreshToken=${r2}` },
+      headers: {
+        Cookie: `refreshToken=${r2}`,
+        Origin: "http://localhost:5173",
+      },
     });
     expect(logout.status).toBe(204);
     const afterLogout = await refresh(account.cookie);
