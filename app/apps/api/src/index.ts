@@ -3,6 +3,7 @@ import type { Server as HttpServer } from "node:http";
 import app from "./app.js";
 import { env } from "./lib/env.js";
 import { setRealtimeServer } from "./lib/realtime.js";
+import { purgeExpiredSessions } from "./lib/session.js";
 import { purgeExpiredSendKeys } from "./services/room.service.js";
 import { attachSocketServer } from "./ws/socket.js";
 
@@ -20,3 +21,12 @@ function purgeSendKeys(): void {
 }
 purgeSendKeys();
 setInterval(purgeSendKeys, sendKeyPurgeIntervalMs).unref();
+
+// C6: delete session rows more than a day past expiry at startup and then hourly.
+function purgeSessions(): void {
+  purgeExpiredSessions().catch((error: unknown) => {
+    console.error("expired session purge failed", error);
+  });
+}
+purgeSessions();
+setInterval(purgeSessions, sendKeyPurgeIntervalMs).unref();

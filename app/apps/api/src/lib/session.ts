@@ -373,3 +373,20 @@ export async function findRefreshFamilyId(
   });
   return session?.familyId ?? null;
 }
+
+// C6: rows are kept for a day past their expiry. Every row of a family inherits the expiry of
+// the session it was rotated from, so a family ages out together; the A1 grace window (120 s)
+// and reuse detection only matter for tokens that can still be presented, and an expired token
+// is rejected before either is consulted. Session.replacedById is a plain column, not a
+// foreign key, so deleting in any order cannot violate a constraint.
+export const expiredSessionRetentionMs = 24 * 60 * 60 * 1000;
+export async function purgeExpiredSessions(
+  now: Date = new Date(),
+): Promise<number> {
+  const { count } = await prisma.session.deleteMany({
+    where: {
+      expiresAt: { lt: new Date(now.getTime() - expiredSessionRetentionMs) },
+    },
+  });
+  return count;
+}
