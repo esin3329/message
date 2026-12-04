@@ -38,7 +38,10 @@ const cookieOf = (response: Response): string => {
 const refresh = (cookieValue: string): Promise<Response> =>
   app.request("/api/auth/refresh", {
     method: "POST",
-    headers: { Cookie: `refreshToken=${cookieValue}` },
+    headers: {
+      Cookie: `refreshToken=${cookieValue}`,
+      Origin: "http://localhost:5173",
+    },
   });
 
 async function newAccount(): Promise<{
