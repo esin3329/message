@@ -2,6 +2,8 @@ import type { Server as HttpServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../lib/db.js";
+import { logger } from "../lib/logger.js";
+import { metrics } from "../lib/metrics.js";
 import {
   isFamilyRevoked,
   verifyAccessToken,
@@ -177,7 +179,14 @@ export function attachSocketServer(
       };
       sessionDeadlines.set(socket, session.expiresAt.getTime());
       next();
-    } catch {
+    } catch (error) {
+      // G3: the reason is one of our own two messages or a jose verification error; neither
+      // contains the token. The client only ever sees "unauthorized".
+      metrics.increment("auth.failures", { source: "socket_handshake" });
+      logger.warn({
+        event: "socket.auth_failed",
+        reason: error instanceof Error ? error.message : "unknown",
+      });
       next(new Error("unauthorized"));
     }
   });
@@ -294,7 +303,7 @@ export function attachSocketServer(
     try {
       ack({ rooms: await listRoomHeads(socket.data.userId) });
     } catch (error) {
-      console.error("sync:heads failed", error);
+      logger.error({ event: "socket.sync_heads_failed", err: error });
       ack({
         error: {
           code: "INTERNAL_ERROR",
@@ -362,7 +371,7 @@ export function attachSocketServer(
       answer?.({ expiresAt: new Date(socket.data.expiresAt).toISOString() });
     } catch (error) {
       if (!(error instanceof AuthRefreshRejectedError)) {
-        console.error("auth:refresh failed", error);
+        logger.error({ event: "socket.auth_refresh_failed", err: error });
       }
       answer?.({
         error: {
@@ -481,7 +490,7 @@ export function attachSocketServer(
       } catch (error) {
         // The row is stored, so the sender gets a successful ack. Receivers recover through the
         // seq gap check, the periodic sync:heads comparison, or the sender's idempotent resend (B1).
-        console.error("message broadcast failed", error);
+        logger.error({ event: "socket.broadcast_failed", err: error });
       }
       ack(result);
     } catch (error) {
@@ -523,6 +532,7 @@ export function attachSocketServer(
         });
         return;
       }
+      logger.error({ event: "socket.message_send_failed", err: error });
       ack({
         error: {
           code: "INTERNAL_ERROR",

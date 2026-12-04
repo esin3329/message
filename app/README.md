@@ -23,7 +23,7 @@
 | `apps/web` | React, Vite                     | http://localhost:5173 |
 | `apps/api` | Hono, Prisma, SQLite, Socket.IO | http://localhost:3000 |
 
-개발 중에는 `localhost`를 쓴다. 웹 개발 서버(`dev`, `preview`)가 `/api`와 `/socket.io`를 API로 프록시하므로 브라우저는 http://localhost:5173 한 출처만 본다. 웹을 API와 다른 출처에 배포하려면 빌드 때 `VITE_API_ORIGIN`(예: `https://api.example.com`)을 주고 API의 `CORS_ORIGINS`에 웹 출처를 넣는다. API 상태는 http://localhost:3000/api/health 에서 확인한다.
+개발 중에는 `localhost`를 쓴다. 웹 개발 서버(`dev`, `preview`)가 `/api`와 `/socket.io`를 API로 프록시하므로 브라우저는 http://localhost:5173 한 출처만 본다. 웹을 API와 다른 출처에 배포하려면 빌드 때 `VITE_API_ORIGIN`(예: `https://api.example.com`)을 주고 API의 `CORS_ORIGINS`에 웹 출처를 넣는다. API 상태는 http://localhost:3000/api/health (프로세스)와 http://localhost:3000/api/ready (DB 포함)에서 확인한다. 로그·지표·종료 동작은 [운영](#운영-헬스체크--로그--정상-종료)에 있다.
 
 ## 필요한 것
 
@@ -68,12 +68,15 @@ cp apps/api/.env.example apps/api/.env
 
 선택 변수(zod 스키마는 `apps/api/src/lib/env.ts`):
 
-| 변수            | 기본값                  | 설명                                                          |
-| --------------- | ----------------------- | ------------------------------------------------------------- |
-| `CORS_ORIGINS`  | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
-| `COOKIE_SECURE` | `true`                  | HTTPS가 아닌 `localhost` 외 호스트에서는 `false`              |
-| `CSP_MODE`      | `report-only`           | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`)           |
-| `HSTS_MAX_AGE`  | `31536000`              | `Strict-Transport-Security` max-age(초)                       |
+| 변수                      | 기본값                  | 설명                                                          |
+| ------------------------- | ----------------------- | ------------------------------------------------------------- |
+| `CORS_ORIGINS`            | `http://localhost:5173` | CORS와 Socket.IO가 허용하는 출처 목록(쉼표 구분, 정확히 일치) |
+| `COOKIE_SECURE`           | `true`                  | HTTPS가 아닌 `localhost` 외 호스트에서는 `false`              |
+| `CSP_MODE`                | `report-only`           | 웹 문서 CSP 적용 방식(`report-only` 또는 `enforce`)           |
+| `HSTS_MAX_AGE`            | `31536000`              | `Strict-Transport-Security` max-age(초)                       |
+| `LOG_LEVEL`               | `info`                  | 로그 수준(`fatal`~`trace`, `silent`). 테스트는 `silent`       |
+| `SHUTDOWN_TIMEOUT_MS`     | `10000`                 | 정상 종료가 연결을 기다리는 최대 시간(ms)                     |
+| `METRICS_LOG_INTERVAL_MS` | `60000`                 | `metrics` 로그 줄 간격(ms), `0`이면 끔                        |
 
 ### 3. 데이터베이스
 
@@ -161,6 +164,67 @@ Chrome 프로필을 나눠 http://localhost:5173 을 각각 연다. 같은 프�
 - `/embed/*`는 외부 사이트 임베드용으로 예약만 해 두었고 지금은 메인 앱과 같이 `frame-ancestors 'none'`이다.
 - 서버 상태(refresh 폐기 레지스트리, 레이트 리밋 저장소, Socket.IO 방, 메시지 멱등 키 정리 타이머)는 프로세스 메모리에 있으므로 인스턴스는 한 개만 띄운다.
 - 리버스 프록시 뒤에서는 주소별 제한(가입, 로그인)이 프록시 주소 단위로 집계된다.
+
+## 운영 (헬스체크 · 로그 · 정상 종료)
+
+### 헬스체크
+
+| 경로          | 용도      | 응답                                                                                                                                                                                                                                                        |
+| ------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/api/health` | liveness  | 프로세스가 요청을 받으면 항상 `200 {"status":"ok"}`. DB를 보지 않으므로 DB 장애로 정상 프로세스가 재시작되지 않는다.                                                                                                                                        |
+| `/api/ready`  | readiness | DB `SELECT 1`이 2초 안에 성공하면 `200 {"status":"ok"}`. 실패·시간 초과는 `503 {"status":"unavailable"}`, 종료 중은 `503 {"status":"shutting_down"}`이며 둘 다 `Retry-After: 5`가 붙는다. 원인은 응답에 싣지 않고 로그(`ready.database_failed`)에만 남긴다. |
+
+로드 밸런서의 트래픽 판단은 `/api/ready`, 프로세스 재시작 판단은 `/api/health`를 쓴다. 두 경로 모두 `Cache-Control: no-store`다.
+
+### 로그
+
+표준 출력에 줄당 JSON 하나(pino)를 쓴다. 모든 줄은 `level`, `time`(ISO 8601), `event`(점으로 구분한 이름)를 가진다. 수준은 `LOG_LEVEL`로 정하고(기본 `info`, 테스트는 `silent`), 코드에서는 `src/lib/logger.ts`의 `logger`로 `logger.info({ event: "이름", ...필드 })` 형태로만 쓴다.
+
+**개인정보·민감 데이터 규칙.** 메시지 본문, 토큰, 쿠키, 비밀번호, 사용자 이름, IP 주소, User-Agent, 쿼리 문자열은 로그 필드로 넘기지 않는다. 요청 로그는 매칭된 라우트 패턴(`/api/rooms/:id/messages`)만 남기고 실제 URL은 남기지 않으며, 일치하는 라우트가 없으면 `unmatched`로만 쓴다. `authorization`, `cookie`, `set-cookie`, `password`, `token`, `accessToken`, `refreshToken`, `text` 필드는 실수로 넘어와도 `[redacted]`로 바뀐다(이중 방어이지 허용이 아니다). Prisma 오류는 인자(메시지 본문 등)가 들어 있는 두 번째 줄부터와 스택을 버리고 첫 줄만 남긴다.
+
+| `event`                                                                                                           | 수준                                                       | 필드                                                      |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------- |
+| `http.request`                                                                                                    | info (4xx는 warn, 5xx는 error, 헬스체크는 debug)           | `requestId`, `method`, `route`, `status`, `durationMs`    |
+| `http.unhandled_error`                                                                                            | error                                                      | `requestId`, `err`                                        |
+| `ready.database_failed`                                                                                           | warn                                                       | `err`                                                     |
+| `socket.auth_failed` (핸드셰이크 거절)                                                                            | warn                                                       | `reason`                                                  |
+| `socket.connect`, `socket.disconnect`                                                                             | debug                                                      | `socketId`, (`reason`)                                    |
+| `socket.sync_heads_failed`, `socket.auth_refresh_failed`, `socket.message_send_failed`, `socket.broadcast_failed` | error                                                      | `err`                                                     |
+| `purge.failed`                                                                                                    | error                                                      | `job`, `err`                                              |
+| `server.listening`                                                                                                | info                                                       | `port`                                                    |
+| `shutdown.start`, `shutdown.done`, `shutdown.forced`, `shutdown.database_failed`                                  | info (`shutdown.forced`는 warn, `database_failed`는 error) | `reason`, `forced`, `durationMs`, `timeoutMs`, `inFlight` |
+| `process.uncaught_exception`, `process.unhandled_rejection`                                                       | fatal                                                      | `err`                                                     |
+| `metrics`                                                                                                         | info                                                       | `counters`, `gauges`, `histograms` (아래)                 |
+
+`requestId`는 `X-Request-Id` 요청 헤더가 `[A-Za-z0-9_=-]{1,255}`이면 그 값을 쓰고, 아니면 UUID를 만든다. 모든 응답이 같은 값을 `X-Request-Id`로 돌려준다.
+
+아직 pino를 거치지 않는 줄이 둘 있다. `csp-violation`(`lib/cspReport.ts`)과 `refresh.grace`(`routes/auth.ts`)는 `console.warn`으로 JSON 한 줄을 쓰며 `level`과 `time`이 없다. 해당 파일을 소유한 변경에서 `logger`로 옮긴다.
+
+### 지표
+
+프로세스 메모리에만 있고 조회 경로는 없다. `METRICS_LOG_INTERVAL_MS`(기본 60초, `0`이면 끔)마다 `metrics` 로그 한 줄로 내보낸다. 키는 `이름{라벨=값,…}`이며 라벨은 오류 코드·이벤트 이름 같은 유한한 값만 쓴다. 시리즈는 500개까지만 만들고 넘치면 `metrics.dropped_series`로 센다.
+
+| 이름                                            | 종류      | 의미                                                                                                                                  |
+| ----------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `socket.connections`                            | gauge     | 지금 연결된 소켓 수                                                                                                                   |
+| `socket.connects`, `socket.disconnects{reason}` | counter   | 누적 연결, 끊김(Socket.IO 끊김 사유별)                                                                                                |
+| `socket.event_duration{event}`                  | histogram | `message:send`, `sync:heads`, `auth:refresh`의 처리 지연(ms, ack까지). `count`, `sumMs`, `maxMs`(직전 기록 이후 최대), 누적 `buckets` |
+| `socket.acks{event,outcome}`                    | counter   | ack 결과. `outcome`은 `ok` 또는 오류 코드                                                                                             |
+| `auth.failures{source,code}`                    | counter   | 인증 실패. `source`는 `http`(401 응답, `code`는 응답 코드), `socket_handshake`, `socket`(ack `INVALID_SESSION`)                       |
+| `http.request_duration{route}`                  | histogram | 라우트 패턴별 HTTP 처리 지연(ms)                                                                                                      |
+
+지표나 로그를 새로 추가하는 쪽(예: E3 Core Web Vitals 수집)은 `src/lib/logger.ts`의 `logger`와 `src/lib/metrics.ts`의 `metrics.increment(name, labels?)`, `metrics.observe(name, ms, labels?)`, `metrics.gauge(name, read)`만 쓰면 `metrics` 로그 줄에 자동으로 실린다. 수집 경로도 위 개인정보 규칙을 따르고, 라벨에는 URL, 사용자 id, 자유 텍스트를 넣지 않는다.
+
+### 정상 종료
+
+`SIGTERM`/`SIGINT`를 받으면 `src/server.ts`가 다음 순서로 멈춘다. 종료 코드는 정상 `0`, 시간 초과로 연결을 끊었으면 `1`이다.
+
+1. `/api/ready`가 `503 shutting_down`으로 바뀌고, 정리·지표 타이머가 멈춘다.
+2. Socket.IO가 모든 소켓을 닫고(클라이언트에는 `transport close`로 보여 자동 재연결한다) HTTP 서버가 새 연결을 받지 않는다. 처리 중인 HTTP 요청은 끝까지 응답한다.
+3. 이미 시작한 소켓 이벤트(저장 중인 메시지)가 끝날 때까지 기다린다.
+4. Prisma 연결을 닫는다.
+
+2~3이 `SHUTDOWN_TIMEOUT_MS`(기본 10초)를 넘으면 남은 연결을 끊고 `shutdown.forced`를 남긴다. 처리되지 않은 예외(`uncaughtException`, `unhandledRejection`)는 `fatal`로 기록한 뒤 같은 절차로 종료하고 `1`로 끝난다. Windows는 프로세스에 `SIGTERM`을 보낼 수 없으므로 `Ctrl+C`(`SIGINT`)로 같은 경로를 확인한다.
 
 ## Lighthouse
 
