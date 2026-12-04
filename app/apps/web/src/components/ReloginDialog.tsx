@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
+import { errorMessage } from "../errorMessages";
 import { PasswordInput } from "./Inputs";
 import "../styles/relogin.css";
 
@@ -31,11 +32,7 @@ export function ReloginDialog({
     try {
       await onLogin(String(formData.get("password") ?? ""));
     } catch (failure) {
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : "요청을 완료하지 못했습니다",
-      );
+      setError(errorMessage(failure));
     } finally {
       setPending(false);
     }

@@ -10,6 +10,12 @@ import {
 import { allowedOrigins } from "../lib/constants.js";
 import { messageSendLimiter } from "../lib/rateLimit.js";
 import {
+  conversationRoom,
+  excludedRooms,
+  pendingRoom,
+  registerExpiredRooms,
+} from "./broadcast.js";
+import {
   ClientIdConflictError,
   listRoomHeads,
   saveMessage,
@@ -52,12 +58,12 @@ class AuthRefreshRejectedError extends Error {}
 // E1: exclusion rooms replace the per-recipient checks the broadcast used to do. All three are
 // maintained synchronously by the in-memory adapter. An async adapter such as Redis needs
 // the H1 redesign to preserve this boundary.
-const pendingRoom = "pending";
-const revokedRoom = "revoked";
 // A socket sits in `exp:<ceil(expiresAt / 10s)>`. Every bucket whose start time has passed is
 // excluded, so a socket stops receiving up to 10s before its actual expiry (the safe direction)
 // and never receives anything after it, even if the disconnect timer is late.
 const expiryBucketMs = 10_000;
+// F3: same cap as the room list preview (`RoomEntry.lastMessage`).
+const lastMessagePreviewLength = 80;
 const expiryRoom = (bucket: number): string => `exp:${bucket}`;
 
 export type RealtimeServer = Server<
@@ -526,20 +532,45 @@ export function attachSocketServer(
     }
   }
 
+  // The expiry buckets that already started, read from the (injectable) clock.
+  function expiredRooms(): string[] {
+    const now = (options.now ?? Date.now)();
+    const expired: string[] = [];
+    for (const bucket of activeBuckets.keys())
+      if ((bucket - 1) * expiryBucketMs <= now)
+        expired.push(expiryRoom(bucket));
+    return expired;
+  }
+  // REST-triggered room, list, and member notices (routes/rooms.ts) share this boundary.
+  registerExpiredRooms(io, expiredRooms);
+
   // E1: one room-level emit with exclusion rooms, in a single synchronous section after the
   // transaction commit. `pending` holds sockets whose setup has not finished; `revoked` holds the
   // sockets of families whose revocation was decided (they are disconnected right after); the
   // started expiry buckets hold sockets whose access token already expired. A decision made
   // before this section is always honored; one made after it is "decided after the message".
   function emitNow(roomId: string, result: ChatMessage): void {
-    const now = (options.now ?? Date.now)();
-    const expiredBuckets: string[] = [];
-    for (const bucket of activeBuckets.keys())
-      if ((bucket - 1) * expiryBucketMs <= now)
-        expiredBuckets.push(expiryRoom(bucket));
-    io.to(`conversation:${roomId}`)
-      .except([pendingRoom, revokedRoom, ...expiredBuckets])
-      .emit("message:new", result);
+    const conversation = conversationRoom(roomId);
+    const excluded = excludedRooms(io);
+    io.to(conversation).except(excluded).emit("message:new", result);
+    // F3: list activity. Members get the preview; everyone else only learns that the room is
+    // active, so neither the text nor who wrote it leaves the membership.
+    io.to(conversation)
+      .except(excluded)
+      .emit("room:activity", {
+        roomId,
+        lastMessageAt: result.createdAt,
+        lastMessage: {
+          text: [...result.text].slice(0, lastMessagePreviewLength).join(""),
+          sender: result.sender,
+          createdAt: result.createdAt,
+        },
+      });
+    io.except([conversation, ...excluded]).emit("room:activity", {
+      roomId,
+      lastMessageAt: result.createdAt,
+      lastMessage: null,
+    });
   }
 
   return io;

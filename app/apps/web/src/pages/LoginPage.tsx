@@ -4,6 +4,7 @@ import { useAuth } from "../hooks/AuthContext";
 import { PasswordInput, ThemeToggle } from "../components/Inputs";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
+import { errorCode, errorMessage, messageForCode } from "../errorMessages";
 
 type FormState = { error: string | null };
 const initialState: FormState = { error: null };
@@ -29,15 +30,12 @@ export default function LoginPage(): ReactElement {
           "password",
         ) as HTMLInputElement | null;
         if (passwordInput) passwordInput.value = "";
+        // A malformed login body gets the same answer as a wrong password.
         return {
           error:
-            mode === "login" &&
-            error instanceof Error &&
-            error.message.includes("올바르지 않습니다")
-              ? "사용자명 또는 비밀번호가 올바르지 않습니다"
-              : error instanceof Error
-                ? error.message
-                : "요청을 완료하지 못했습니다",
+            mode === "login" && errorCode(error) === "INVALID_INPUT"
+              ? messageForCode("INVALID_CREDENTIALS")
+              : errorMessage(error),
         };
       }
     },

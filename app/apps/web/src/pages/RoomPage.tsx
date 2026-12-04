@@ -29,6 +29,16 @@ import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
 import { RoomSeqSync, type SyncBoundary } from "../messageSync";
+import { ApiRequestError, errorMessage, requestError } from "../errorMessages";
+import {
+  onMemberChanged,
+  onNewMessage,
+  onRoomDeleted,
+  onRoomHeads,
+  onRoomUpdated,
+  onSessionReady,
+  useConnectionState,
+} from "../socket";
 import {
   dropSentMessages,
   keepSendQueueFor,
@@ -87,6 +97,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [renaming, setRenaming] = useState(false);
   const [roomNameDraft, setRoomNameDraft] = useState("");
   const [actionError, setActionError] = useState("");
+  const [joining, setJoining] = useState(false);
   const [seqSync] = useState(() => {
     const fetchSlice = async (cursor: {
       afterSeq?: string;
@@ -125,7 +136,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         param: { id: roomId },
       });
       if (response.status === 404) return null;
-      if (!response.ok) throw new Error("대화방을 불러오지 못했습니다");
+      if (!response.ok) throw await requestError(response);
       return response.json();
     },
   });
@@ -152,15 +163,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         param: { id: roomId },
         query: pageParam ? { cursor: pageParam } : {},
       });
-      if (!response.ok)
-        throw new Error(
-          response.status === 403
-            ? "대화방 참여자만 메시지를 볼 수 있습니다"
-            : "메시지를 불러오지 못했습니다",
-        );
+      if (!response.ok) throw await requestError(response);
       const page = await response.json();
-      if (!("nextCursor" in page))
-        throw new Error("메시지 응답 형식이 올바르지 않습니다");
+      if (!("nextCursor" in page)) throw new ApiRequestError("UNKNOWN", 200);
       return page;
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
@@ -360,63 +365,44 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   }, [queryClient, roomId, seqSync, settleHistoryBuffer, updateMessages]);
 
   useEffect(() => {
-    let cleanup = (): void => {};
-    let active = true;
-    // Socket code is loaded only after authentication, keeping it out of the public login entry chunk.
     // The persistent socket survives token refresh, so listeners attach to the socket itself rather than a single generation.
-    void import("../socket").then(
-      ({
-        onNewMessage,
-        onRoomHeads,
-        onSessionReady,
-        onRoomUpdated,
-        onRoomDeleted,
-        onMemberChanged,
-      }) => {
-        if (!active) return;
-        const offMessages = onNewMessage((message) => {
-          if (message.roomId === roomId) seqSync.receive(message);
-        });
-        const offHeads = onRoomHeads((heads) => {
-          const head = heads.find((item) => item.roomId === roomId);
-          if (head) seqSync.onHead(head.lastSeq);
-        });
-        const offReady = onSessionReady((rooms) => {
-          const head = rooms?.find((item) => item.roomId === roomId);
-          seqSync.onSessionReady(rooms ? (head?.lastSeq ?? 0) : null);
-        });
-        // C3: room lifecycle notices update the screen in place.
-        const offUpdated = onRoomUpdated((update) => {
-          if (update.roomId !== roomId) return;
-          queryClient.setQueryData<RoomDetail>(["room", roomId], (current) =>
-            current ? { ...current, name: update.name } : current,
-          );
-        });
-        const offDeleted = onRoomDeleted((update) => {
-          if (update.roomId !== roomId) return;
-          queryClient.setQueryData(["room", roomId], null);
-          void queryClient.invalidateQueries({ queryKey: ["rooms"] });
-          navigate("/rooms");
-        });
-        const offMembers = onMemberChanged((change) => {
-          if (change.roomId !== roomId) return;
-          // A former owner's departure can also change the caller's role.
-          void queryClient.invalidateQueries({ queryKey: ["room", roomId] });
-          void queryClient.invalidateQueries({ queryKey: ["rooms"] });
-        });
-        cleanup = () => {
-          offMessages();
-          offHeads();
-          offReady();
-          offUpdated();
-          offDeleted();
-          offMembers();
-        };
-      },
-    );
+    const offMessages = onNewMessage((message) => {
+      if (message.roomId === roomId) seqSync.receive(message);
+    });
+    const offHeads = onRoomHeads((heads) => {
+      const head = heads.find((item) => item.roomId === roomId);
+      if (head) seqSync.onHead(head.lastSeq);
+    });
+    const offReady = onSessionReady((rooms) => {
+      const head = rooms?.find((item) => item.roomId === roomId);
+      seqSync.onSessionReady(rooms ? (head?.lastSeq ?? 0) : null);
+    });
+    // C3: room lifecycle notices update the screen in place.
+    const offUpdated = onRoomUpdated((update) => {
+      if (update.roomId !== roomId) return;
+      queryClient.setQueryData<RoomDetail>(["room", roomId], (current) =>
+        current ? { ...current, name: update.name } : current,
+      );
+    });
+    const offDeleted = onRoomDeleted((update) => {
+      if (update.roomId !== roomId) return;
+      queryClient.setQueryData(["room", roomId], null);
+      void queryClient.invalidateQueries({ queryKey: ["rooms"] });
+      navigate("/rooms");
+    });
+    const offMembers = onMemberChanged((change) => {
+      if (change.roomId !== roomId) return;
+      // A former owner's departure can also change the caller's role.
+      void queryClient.invalidateQueries({ queryKey: ["room", roomId] });
+      void queryClient.invalidateQueries({ queryKey: ["rooms"] });
+    });
     return () => {
-      active = false;
-      cleanup();
+      offMessages();
+      offHeads();
+      offReady();
+      offUpdated();
+      offDeleted();
+      offMembers();
       seqSync.onSessionReady(null);
     };
   }, [roomId, queryClient, navigate, seqSync]);
@@ -440,70 +426,65 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     dropSentMessages(new Set(messages.map((message) => message.id)));
   }, [messages, queue.items]);
 
-  const join = async (): Promise<void> => {
-    const response = await api.api.rooms[":id"].members.me.$post({
-      param: { id: roomId },
-    });
-    if (!response.ok) {
-      navigate("/rooms");
-      return;
+  // F5: a failed action keeps the screen and says why (role="alert"); the code decides the text.
+  const attempt = async (action: () => Promise<void>): Promise<void> => {
+    setActionError("");
+    try {
+      await action();
+    } catch (failure) {
+      setActionError(errorMessage(failure));
     }
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
-    await queryClient.invalidateQueries({ queryKey: ["room", roomId] });
-    await queryClient.invalidateQueries({ queryKey: ["messages", roomId] });
+  };
+
+  const join = async (): Promise<void> => {
+    if (joining) return;
+    setJoining(true);
+    await attempt(async () => {
+      const response = await api.api.rooms[":id"].members.me.$post({
+        param: { id: roomId },
+      });
+      if (!response.ok) throw await requestError(response);
+      await queryClient.invalidateQueries({ queryKey: ["rooms"] });
+      await queryClient.invalidateQueries({ queryKey: ["room", roomId] });
+      await queryClient.invalidateQueries({ queryKey: ["messages", roomId] });
+    });
+    setJoining(false);
   };
 
   // C3: self-leave — the server drops this user's sockets from the room and tells the rest.
-  const leave = async (): Promise<void> => {
-    const response = await api.api.rooms[":id"].members.me.$delete({
-      param: { id: roomId },
+  const leave = (): Promise<void> =>
+    attempt(async () => {
+      const response = await api.api.rooms[":id"].members.me.$delete({
+        param: { id: roomId },
+      });
+      if (!response.ok) throw await requestError(response);
+      await queryClient.invalidateQueries({ queryKey: ["rooms"] });
+      navigate("/rooms");
     });
-    if (!response.ok) {
-      setActionError("대화방에서 나가지 못했습니다");
-      return;
-    }
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
-    navigate("/rooms");
-  };
 
   // C3: owner-only rename.
-  const rename = async (): Promise<void> => {
-    const response = await api.api.rooms[":id"].$patch({
-      param: { id: roomId },
-      json: { name: roomNameDraft },
+  const rename = (): Promise<void> =>
+    attempt(async () => {
+      const response = await api.api.rooms[":id"].$patch({
+        param: { id: roomId },
+        json: { name: roomNameDraft },
+      });
+      if (!response.ok) throw await requestError(response);
+      queryClient.setQueryData(["room", roomId], await response.json());
+      setRenaming(false);
+      await queryClient.invalidateQueries({ queryKey: ["rooms"] });
     });
-    if (!response.ok) {
-      setActionError(
-        (response.status as number) === 403
-          ? "방 소유자만 이름을 바꿀 수 있습니다"
-          : "방 이름을 바꾸지 못했습니다",
-      );
-      return;
-    }
-    queryClient.setQueryData(["room", roomId], await response.json());
-    setRenaming(false);
-    setActionError("");
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
-  };
 
   // C3: owner-only soft delete.
-  const remove = async (): Promise<void> => {
-    const response = await api.api.rooms[":id"].$delete({
-      param: { id: roomId },
+  const remove = (): Promise<void> =>
+    attempt(async () => {
+      const response = await api.api.rooms[":id"].$delete({
+        param: { id: roomId },
+      });
+      if (!response.ok) throw await requestError(response);
+      await queryClient.invalidateQueries({ queryKey: ["rooms"] });
+      navigate("/rooms");
     });
-    if (!response.ok) {
-      // The route itself only answers 204/400; ownership failures come from the app-level
-      // error handler, so the status is read as a plain number here.
-      setActionError(
-        (response.status as number) === 403
-          ? "방 소유자만 삭제할 수 있습니다"
-          : "방을 삭제하지 못했습니다",
-      );
-      return;
-    }
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
-    navigate("/rooms");
-  };
 
   const loadOlder = useCallback(async () => {
     if (loadingPrevious.current || !hasMore) return;
@@ -620,7 +601,10 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     queryClient,
   ]);
 
-  const roomError = roomQuery.error?.message ?? "대화방을 찾을 수 없습니다";
+  // F5: a failed lookup goes through the central mapping; a missing room (404) is not an error.
+  const roomError = roomQuery.isError
+    ? errorMessage(roomQuery.error)
+    : "대화방을 찾을 수 없습니다";
   useDocumentTitle(
     roomQuery.isPending
       ? "불러오는 중"
@@ -638,6 +622,15 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         <h1 ref={headingRef} tabIndex={-1}>
           {roomError}.
         </h1>
+        {roomQuery.isError && (
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => void roomQuery.refetch()}
+          >
+            다시 시도
+          </button>
+        )}
         <Link to="/rooms">목록으로</Link>
       </main>
     );
@@ -730,6 +723,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
           </button>
         </div>
       </header>
+      <ConnectionBanner />
       {actionError && (
         <p className="form-error" role="alert">
           {actionError}
@@ -744,11 +738,14 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
           <p>대화방에 참여하면 메시지 기록을 읽고 대화를 나눌 수 있어요.</p>
           <button
             className="primary-button"
+            disabled={joining}
+            aria-busy={joining}
             onClick={() => {
               void join();
             }}
           >
-            대화방 참여하기 <span aria-hidden="true">→</span>
+            {joining ? "참여하는 중…" : "대화방 참여하기"}{" "}
+            <span aria-hidden="true">→</span>
           </button>
         </section>
       ) : (
@@ -822,7 +819,18 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
           </section>
           {messagesQuery.isError && (
             <p className="form-error" role="alert">
-              {messagesQuery.error.message}
+              {errorMessage(messagesQuery.error)}{" "}
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => {
+                  void (messagesQuery.isFetchNextPageError
+                    ? messagesQuery.fetchNextPage()
+                    : messagesQuery.refetch());
+                }}
+              >
+                다시 시도
+              </button>
             </p>
           )}
           <ChatInput
@@ -863,6 +871,50 @@ function BoundaryMarker({
       <button type="button" className="quiet-button" onClick={load}>
         이전 메시지 불러오기
       </button>
+    </div>
+  );
+}
+
+// F2: connection banner. It stays out of the way until a connection that was working is lost;
+// the first, healthy connect never shows it. After a loss it shows "연결됨" for one second once
+// the socket is back. Typing and sending stay available throughout: unsent text waits in the
+// B1 queue and goes out when the connection returns.
+const connectedNoticeMs = 1000;
+function ConnectionBanner(): ReactElement {
+  const state = useConnectionState();
+  const lost = state === "reconnecting" || state === "offline";
+  const [phase, setPhase] = useState<"ok" | "lost" | "recovered">(
+    lost ? "lost" : "ok",
+  );
+  if (lost && phase !== "lost") setPhase("lost");
+  else if (phase === "lost" && state === "connected") setPhase("recovered");
+  useEffect(() => {
+    if (phase !== "recovered") return;
+    const timer = window.setTimeout(() => setPhase("ok"), connectedNoticeMs);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
+  let text = "";
+  if (phase === "recovered") text = "연결됨";
+  else if (phase === "lost")
+    text =
+      state === "offline"
+        ? "오프라인 상태입니다. 연결되면 자동으로 전송됩니다."
+        : "다시 연결하는 중…";
+  // The region stays mounted while empty so assistive technology announces the changes.
+  return (
+    <div role="status" aria-live="polite" aria-label="연결 상태">
+      {text && (
+        <p
+          className={
+            phase === "recovered"
+              ? "connection-banner connection-banner-ok"
+              : "connection-banner"
+          }
+        >
+          {text}
+        </p>
+      )}
     </div>
   );
 }

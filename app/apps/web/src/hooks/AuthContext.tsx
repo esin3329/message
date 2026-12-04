@@ -19,7 +19,7 @@ import {
 import { ReloginDialog } from "../components/ReloginDialog";
 import { hasActiveSocket } from "../socketLifecycle";
 import type { User } from "../types";
-import { rateLimitMessage } from "../rateLimitMessage";
+import { requestError } from "../errorMessages";
 import { clearSendQueue, keepSendQueueFor } from "../sendQueue";
 
 export type Credentials = { username: string; password: string };
@@ -85,11 +85,15 @@ export function AuthProvider({
           // persistent socket in place; subscriptions and rooms stay intact (B3).
           if (!activeUserId.current) return;
           const captured = generation.current;
-          void import("../socket").then(({ connectSocket, refreshSocketAuth }) => {
-            if (captured !== generation.current || !activeUserId.current) return;
-            if (hasActiveSocket()) refreshSocketAuth(event.session.accessToken);
-            else connectSocket(event.session.accessToken);
-          });
+          void import("../socket").then(
+            ({ connectSocket, refreshSocketAuth }) => {
+              if (captured !== generation.current || !activeUserId.current)
+                return;
+              if (hasActiveSocket())
+                refreshSocketAuth(event.session.accessToken);
+              else connectSocket(event.session.accessToken);
+            },
+          );
           return;
         }
         case "health": {
@@ -203,14 +207,7 @@ export function AuthProvider({
     generation.current += 1;
     const captured = generation.current;
     const response = await api.api.auth.login.$post({ json: credentials });
-    const limited = rateLimitMessage(response);
-    if (limited) throw new Error(limited);
-    if (!response.ok)
-      throw new Error(
-        response.status === 401
-          ? "사용자명 또는 비밀번호가 올바르지 않습니다"
-          : "로그인 요청을 완료하지 못했습니다",
-      );
+    if (!response.ok) throw await requestError(response);
     const data = await response.json();
     if (captured !== generation.current) return;
     // The same user signing in again (re-login dialog) keeps the cache; another user starts clean.
@@ -234,14 +231,7 @@ export function AuthProvider({
     generation.current += 1;
     const captured = generation.current;
     const response = await api.api.auth.register.$post({ json: credentials });
-    const limited = rateLimitMessage(response);
-    if (limited) throw new Error(limited);
-    if (!response.ok)
-      throw new Error(
-        response.status === 409
-          ? "이미 사용 중인 사용자명입니다"
-          : "가입할 수 없습니다. 입력 내용을 확인해 주세요",
-      );
+    if (!response.ok) throw await requestError(response);
     if (captured !== generation.current) return;
     await login(credentials);
   }

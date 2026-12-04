@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactElement } from "react";
+import { useRef, useState, type FormEvent, type ReactElement } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api";
@@ -8,7 +8,8 @@ import { RoomListItem } from "../components/RoomListItem";
 import { useLoadMoreSentinel } from "../hooks/useLoadMoreSentinel";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
-import { rateLimitMessage } from "../rateLimitMessage";
+import { useRoomListRealtime } from "../hooks/useRoomListRealtime";
+import { ApiRequestError, errorMessage, requestError } from "../errorMessages";
 import type { RoomPage } from "../types";
 
 // C2: one keyset page of rooms. The server applies the membership filter before pagination.
@@ -19,10 +20,9 @@ async function fetchRooms(
   const response = await api.api.rooms.$get({
     query: { ...query, ...(cursor ? { cursor } : {}) },
   });
-  if (!response.ok) throw new Error("대화방 목록을 불러오지 못했습니다");
+  if (!response.ok) throw await requestError(response);
   const page = await response.json();
-  if (!Array.isArray(page.rooms))
-    throw new Error("대화방 목록 응답 형식이 올바르지 않습니다");
+  if (!Array.isArray(page.rooms)) throw new ApiRequestError("UNKNOWN", 200);
   return page;
 }
 
@@ -35,11 +35,15 @@ export default function RoomListPage(): ReactElement {
   const [roomName, setRoomName] = useState("");
   const [browseSearch, setBrowseSearch] = useState("");
   const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
   const mineQuery = useInfiniteQuery({
     queryKey: ["rooms", "mine"],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => fetchRooms({ scope: "mine" }, pageParam),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    // F3: coming back to the tab shows the current lists.
+    refetchOnWindowFocus: true,
   });
   const browseQuery = useInfiniteQuery({
     queryKey: ["rooms", "discover", browseSearch.trim()],
@@ -53,7 +57,9 @@ export default function RoomListPage(): ReactElement {
         pageParam,
       ),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    refetchOnWindowFocus: true,
   });
+  useRoomListRealtime(user?.id);
   const mineRooms = mineQuery.data?.pages.flatMap((page) => page.rooms) ?? [];
   const browseRooms =
     browseQuery.data?.pages.flatMap((page) => page.rooms) ?? [];
@@ -69,29 +75,23 @@ export default function RoomListPage(): ReactElement {
 
   async function createRoom(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
+    // The ref closes the gap before the disabled button is rendered (Enter pressed twice).
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    setCreating(true);
     setError("");
-    const response = await api.api.rooms.$post({ json: { name: roomName } });
-    if (!response.ok) {
-      setError(rateLimitMessage(response) ?? "대화방을 만들지 못했습니다");
-      return;
+    try {
+      const response = await api.api.rooms.$post({ json: { name: roomName } });
+      if (!response.ok) throw await requestError(response);
+      const room = await response.json();
+      await queryClient.invalidateQueries({ queryKey: ["rooms"] });
+      navigate(`/rooms/${room.id}`);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
     }
-    const room = await response.json();
-    await queryClient.invalidateQueries({ queryKey: ["rooms"] });
-    navigate(`/rooms/${room.id}`);
-  }
-  async function joinRoom(roomId: string): Promise<void> {
-    const response = await api.api.rooms[":id"].members.me.$post({
-      param: { id: roomId },
-    });
-    if (!response.ok) {
-      setError("대화방에 참여하지 못했습니다");
-      return;
-    }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["rooms"] }),
-      queryClient.invalidateQueries({ queryKey: ["room", roomId] }),
-    ]);
-    navigate(`/rooms/${roomId}`);
   }
 
   return (
@@ -156,8 +156,14 @@ export default function RoomListPage(): ReactElement {
             value={roomName}
             onChange={(event) => setRoomName(event.target.value)}
           />
-          <button type="submit" className="primary-button">
-            새 방 만들기 <span aria-hidden="true">+</span>
+          <button
+            type="submit"
+            className="primary-button"
+            disabled={creating}
+            aria-busy={creating}
+          >
+            {creating ? "만드는 중…" : "새 방 만들기"}{" "}
+            <span aria-hidden="true">+</span>
           </button>
         </form>
         {error && (
@@ -167,9 +173,16 @@ export default function RoomListPage(): ReactElement {
         )}
         {mineQuery.isPending ? (
           <p className="empty-state">대화방을 불러오는 중…</p>
-        ) : mineQuery.isError ? (
+        ) : mineQuery.isError && !mineQuery.data ? (
           <p className="form-error" role="alert">
-            {mineQuery.error.message}
+            {errorMessage(mineQuery.error)}{" "}
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void mineQuery.refetch()}
+            >
+              다시 시도
+            </button>
           </p>
         ) : mineRooms.length ? (
           <div className="room-list">
@@ -233,23 +246,22 @@ export default function RoomListPage(): ReactElement {
         </form>
         {browseQuery.isPending ? (
           <p className="empty-state">대화방을 불러오는 중…</p>
-        ) : browseQuery.isError ? (
+        ) : browseQuery.isError && !browseQuery.data ? (
           <p className="form-error" role="alert">
-            {browseQuery.error.message}
+            {errorMessage(browseQuery.error)}{" "}
+            <button
+              type="button"
+              className="quiet-button"
+              onClick={() => void browseQuery.refetch()}
+            >
+              다시 시도
+            </button>
           </p>
         ) : browseRooms.length ? (
           <div className="room-list">
             {browseRooms.map((room) => (
               <div className="room-row" key={room.id}>
                 <RoomListItem room={room} mine={false} />
-                <button
-                  className="join-link"
-                  onClick={() => {
-                    void joinRoom(room.id);
-                  }}
-                >
-                  참여하기
-                </button>
               </div>
             ))}
             {browseQuery.hasNextPage && (

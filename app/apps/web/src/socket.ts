@@ -3,6 +3,8 @@ import type {
   ChatMessage,
   ClientToServerEvents,
   MemberChanged,
+  RoomActivity,
+  RoomCreated,
   RoomDeleted,
   RoomUpdated,
   ServerToClientEvents,
@@ -10,6 +12,7 @@ import type {
 import { apiOrigin } from "./apiOrigin";
 import { authSession } from "./authSession";
 import { markSocketActive } from "./socketLifecycle";
+import { setSocketPhase } from "./connectionState";
 import { HeadsPoller, type HeadsResult, type RoomHead } from "./messageSync";
 import {
   bindSendTransport,
@@ -17,6 +20,16 @@ import {
   sendTransportStateChanged,
   type SendOutcome,
 } from "./sendQueue";
+
+// F2: the connection state store lives in connectionState.ts (no socket.io dependency, so it can
+// be tested alone); the socket module is where screens read it.
+export {
+  getConnectionState,
+  subscribeConnectionState,
+  useConnectionState,
+  type ConnectionState,
+} from "./connectionState";
+
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 type SocketListener = (socket: AppSocket) => void;
 type ReadyListener = (rooms: RoomHead[] | null) => void;
@@ -112,6 +125,16 @@ export function connectSocket(token: string): AppSocket {
     reconnection: true,
   }) as AppSocket;
   socket = created;
+  setSocketPhase("connecting");
+  created.on("connect", () => {
+    if (socket === created) setSocketPhase("connected");
+  });
+  created.on("connect_error", () => {
+    if (socket === created) setSocketPhase("reconnecting");
+  });
+  created.on("disconnect", () => {
+    if (socket === created) setSocketPhase("reconnecting");
+  });
   bindQueueTransport(token);
   created.on("connect", () => {
     for (const listener of listeners) listener(created);
@@ -160,6 +183,7 @@ export function getSocket(): AppSocket | null {
 export function disconnectSocket(): void {
   const previous = socket;
   socket = null;
+  setSocketPhase("none");
   refreshAttempt = null;
   clearReady();
   previous?.disconnect();
@@ -282,6 +306,8 @@ export function onNewMessage(
 
 // C3: room lifecycle notices. One listener per event name, attached like onNewMessage.
 type ServerEventPayloadMap = {
+  "room:created": RoomCreated;
+  "room:activity": RoomActivity;
   "room:updated": RoomUpdated;
   "room:deleted": RoomDeleted;
   "member:joined": MemberChanged;
@@ -326,4 +352,18 @@ export function onMemberChanged(
     offJoined();
     offLeft();
   };
+}
+
+// F3: list notices. `room:created` and `room:activity` reach every signed-in user; the
+// activity preview (`lastMessage`) only arrives for rooms the user belongs to.
+export function onRoomCreated(
+  listener: (created: RoomCreated) => void,
+): () => void {
+  return onServerEvent("room:created", listener);
+}
+
+export function onRoomActivity(
+  listener: (activity: RoomActivity) => void,
+): () => void {
+  return onServerEvent("room:activity", listener);
 }

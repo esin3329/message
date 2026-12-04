@@ -416,20 +416,6 @@ p {
   color: var(--color-fg-muted);
   font-size: 0.75rem;
 }
-.join-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: var(--tap-target);
-  min-height: var(--tap-target);
-  padding: 0.55rem 0.8rem;
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-accent);
-  font-size: 0.8rem;
-  white-space: nowrap;
-}
 .empty-state {
   padding: 3rem 1rem;
   color: var(--color-fg-muted);
@@ -759,4 +745,20 @@ p {
     animation: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* F2: connection banner above the conversation. */
+.connection-banner {
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-raised);
+  color: var(--color-fg);
+  font-size: 0.85rem;
+}
+.connection-banner-ok {
+  border-color: color-mix(in srgb, var(--color-accent) 40%, transparent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
 }
