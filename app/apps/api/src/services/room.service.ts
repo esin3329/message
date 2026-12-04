@@ -38,9 +38,23 @@ export type JoinResult = {
   memberCount: number;
 };
 type ReadMark = Pick<RoomDetail, "lastReadMessageId" | "lastReadSeq">;
-export type RoomMessage = Prisma.MessageGetPayload<{
+type StoredMessageRow = Prisma.MessageGetPayload<{
   include: { sender: { select: { id: true; username: true } } };
 }>;
+// C5: the API contract keeps `senderId` and `sender` non-null. A message whose author's account
+// was deleted (Message.senderId is SET NULL) is served with this placeholder instead. The id can
+// never equal a real user id (those are cuids) and the name cannot be registered (usernames are
+// ASCII), so clients and sender comparisons need no special case.
+export const deletedSender = { id: "deleted-user", username: "탈퇴한 사용자" };
+export type RoomMessage = Omit<StoredMessageRow, "senderId" | "sender"> & {
+  senderId: string;
+  sender: { id: string; username: string };
+};
+function withSender(row: StoredMessageRow): RoomMessage {
+  return row.sender
+    ? { ...row, senderId: row.sender.id, sender: row.sender }
+    : { ...row, senderId: deletedSender.id, sender: { ...deletedSender } };
+}
 export type MessagePage = {
   messages: RoomMessage[];
   nextCursor: string | null;
@@ -145,7 +159,7 @@ async function countUnread(
       SELECT COUNT(*) FROM (
         SELECT 1 FROM "Message" m
         WHERE m."roomId" = rm."roomId" AND m."seq" > COALESCE(rm."lastReadSeq", 0)
-          AND m."senderId" <> rm."userId"
+          AND m."senderId" IS NOT rm."userId"
         LIMIT ${unreadCountCap}
       )
     ) AS "unreadCount"
@@ -161,8 +175,8 @@ type PreviewRow = {
   roomId: string;
   text: string;
   createdAt: string;
-  senderId: string;
-  username: string;
+  senderId: string | null;
+  username: string | null;
 };
 
 async function latestPreviews(db: Prisma.TransactionClient, roomIds: string[]) {
@@ -173,7 +187,7 @@ async function latestPreviews(db: Prisma.TransactionClient, roomIds: string[]) {
     JOIN "Message" m ON m."id" = (
       SELECT "id" FROM "Message" WHERE "roomId" = r."id" ORDER BY "seq" DESC LIMIT 1
     )
-    JOIN "User" u ON u."id" = m."senderId"
+    LEFT JOIN "User" u ON u."id" = m."senderId"
     WHERE r."id" IN (${Prisma.join(roomIds)})
   `;
   return new Map(
@@ -182,7 +196,11 @@ async function latestPreviews(db: Prisma.TransactionClient, roomIds: string[]) {
       {
         text,
         createdAt: new Date(createdAt),
-        sender: { id: senderId, username },
+        // C5: a deleted author is shown as the placeholder; the preview itself is kept.
+        sender:
+          senderId !== null && username !== null
+            ? { id: senderId, username }
+            : { ...deletedSender },
       },
     ]),
   );
@@ -477,7 +495,7 @@ export async function listRoomMessages(
     include: senderInclude,
   });
   const hasMore = fetched.length > 30;
-  const messages = fetched.slice(0, 30);
+  const messages = fetched.slice(0, 30).map(withSender);
   return {
     messages,
     nextCursor: hasMore ? (messages.at(-1)?.id ?? null) : null,
@@ -508,7 +526,7 @@ export async function listRoomMessagesBySeq(
     include: senderInclude,
   });
   const hasMore = fetched.length > limit;
-  const window = fetched.slice(0, limit);
+  const window = fetched.slice(0, limit).map(withSender);
   return { messages: forward ? window : window.reverse(), hasMore };
 }
 
@@ -543,7 +561,7 @@ async function findSentMessage(
   if (message) {
     const { room, ...stored } = message;
     if (stored.roomId === roomId && room.deletedAt) throw roomNotFound();
-    return stored;
+    return withSender(stored);
   }
   // The message is gone but the key survived; a new send must not be
   // answered with a row that no longer exists.
@@ -618,23 +636,35 @@ export async function saveMessage(
         await tx.messageSendKey.create({
           data: { senderId, clientId, messageId: message.id },
         });
-      return { message, replayed: false };
+      return { message: withSender(message), replayed: false };
     });
   } catch (error) {
     // A concurrent send with the same clientId committed first. The transaction rolled back
     // (including its sequence increment), so converge on the winner's row.
     if (!clientId || !isUniqueConflict(error)) throw error;
-    const existing = await findSentMessage(prisma, senderId, clientId, roomId);
+    // Its own transaction: findSentMessage may delete a dangling key, and a bare write would be
+    // rolled back with (or committed by) any transaction another request has open.
+    const existing = await prisma.$transaction((tx) =>
+      findSentMessage(tx, senderId, clientId, roomId),
+    );
     if (!existing) throw error;
     return replayOf(existing, input);
   }
 }
 
+// Idempotency keys are pruned in a transaction of their own, never through the bare client. The
+// better-sqlite3 adapter runs a query issued outside a transaction on the same connection as any
+// open interactive transaction (a message send, a rotation), so a bare deleteMany would be rolled
+// back with it, or commit alongside it. $transaction waits for the open one through the adapter's
+// mutex, which keeps the purge atomic and independent of in-flight sends (same reasoning as
+// purgeExpiredSessions).
 export async function purgeExpiredSendKeys(
   now: number = Date.now(),
 ): Promise<number> {
-  const { count } = await prisma.messageSendKey.deleteMany({
-    where: { createdAt: { lt: new Date(now - sendKeyRetentionMs) } },
+  return prisma.$transaction(async (tx) => {
+    const { count } = await tx.messageSendKey.deleteMany({
+      where: { createdAt: { lt: new Date(now - sendKeyRetentionMs) } },
+    });
+    return count;
   });
-  return count;
 }

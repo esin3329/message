@@ -92,6 +92,12 @@ refresh 실패는 클라이언트가 두 종류로 나눈다. `401`·`403`(`INVA
 - 쿼리 없음 또는 `cursor`: `{ messages (createdAt 내림차순), nextCursor }`, 30건.
 - `afterSeq`·`beforeSeq`·`limit` 중 하나라도 있으면 `{ messages (seq 오름차순), hasMore }`. `afterSeq=n`은 `n`보다 큰 가장 오래된 `limit`건, `beforeSeq=n`은 `n`보다 작은 최신 `limit`건, `limit`만 주면 최신 `limit`건. `afterSeq`와 `beforeSeq`를 함께 주거나 `cursor`와 섞으면 400 `INVALID_INPUT`. 방 멤버만 조회할 수 있다(403/404 규칙 동일).
 
+## 계정 삭제와 메시지 보존(C5)
+
+계정 삭제 엔드포인트는 아직 없다. 사용자 행이 삭제되어도 그 사용자가 쓴 메시지는 지워지지 않는다. 정책은 **대화 보존 우선**이며, `Message.senderId`는 nullable이고 `onDelete: SetNull`이다(방을 지울 때만 메시지가 함께 지워진다). 개인정보 삭제 요구는 계정 삭제 기능을 만들 때 별도로 정한다. 메시지 본문까지 지워야 하면 그 기능이 `text`를 비우는 단계를 더해야 한다.
+
+응답 계약은 그대로다. 작성자가 삭제된 메시지의 `senderId`와 `sender`는 항상 `senderId: "deleted-user"`, `sender: { id: "deleted-user", username: "탈퇴한 사용자" }`로 나간다(두 메시지 조회 형식과 `room:activity` 미리보기). `deleted-user`는 실제 사용자 ID(cuid)와 겹치지 않고 `탈퇴한 사용자`는 가입할 수 없는 이름(ASCII 한정)이므로 클라이언트는 따로 분기하지 않아도 된다. 안 읽음 수는 삭제된 작성자의 메시지도 센다. `MessageSendKey`는 사용자 행과 연결되지 않으며 7일 뒤 정리 작업이 지운다.
+
 ## Socket.IO
 
 핸드셰이크는 `auth: { token }`(액세스 JWT). 서버가 정하는 방은 `user:<id>`, `session:<familyId>`, `conversation:<roomId>`다. CORS·소켓 허용 출처는 `CORS_ORIGINS`.
