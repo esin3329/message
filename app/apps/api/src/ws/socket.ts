@@ -2,6 +2,9 @@ import type { Server as HttpServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { z } from "zod";
 import { prisma } from "../lib/db.js";
+import type { HandshakeRejection } from "../lib/codes.js";
+import { errorFields } from "../lib/errorClass.js";
+import { lifecycle } from "../lib/lifecycle.js";
 import { logger } from "../lib/logger.js";
 import { metrics } from "../lib/metrics.js";
 import {
@@ -56,6 +59,12 @@ class RoomNotFoundError extends Error {}
 // B3: the presented token does not belong to this connection's user and family, or its session
 // is not alive. The socket is disconnected after the error ack.
 class AuthRefreshRejectedError extends Error {}
+// G3: the handshake refused the connection; `reason` is a fixed value safe to log and count.
+class HandshakeRejectedError extends Error {
+  constructor(readonly reason: Exclude<HandshakeRejection, "internal">) {
+    super("unauthorized");
+  }
+}
 
 // E1: exclusion rooms replace the per-recipient checks the broadcast used to do. All three are
 // maintained synchronously by the in-memory adapter. An async adapter such as Redis needs
@@ -150,12 +159,38 @@ export function attachSocketServer(
     expiryTimers.set(socket, timer);
   }
 
+  // G3: every async handler registers with the lifecycle for as long as it can touch the
+  // database, so shutdown waits for it before closing Prisma. Once shutdown started, a handler
+  // that still gets scheduled is refused instead of started.
+  function tracked(task: () => Promise<void>, refused: () => void): void {
+    const end = lifecycle.begin();
+    if (!end) {
+      refused();
+      return;
+    }
+    void task().finally(end);
+  }
+  function refuseAck(ack: unknown): void {
+    if (typeof ack === "function")
+      ack({
+        error: { code: "INTERNAL_ERROR", message: "서버가 종료 중입니다" },
+      });
+  }
+
   io.use(async (socket, next) => {
+    const end = lifecycle.begin();
+    if (!end) {
+      next(new Error("unauthorized"));
+      return;
+    }
     try {
       const token = socket.handshake.auth.token;
-      if (typeof token !== "string") throw new Error("Missing token");
+      if (typeof token !== "string")
+        throw new HandshakeRejectedError("missing_token");
       // verifyAccessToken returns the verified `exp` (B3); the payload is never re-parsed here.
-      const claims = await verifyAccessToken(token);
+      const claims = await verifyAccessToken(token).catch(() => {
+        throw new HandshakeRejectedError("invalid_token");
+      });
       const session = await prisma.session.findUnique({
         where: { id: claims.sessionId },
         select: sessionSelect,
@@ -167,9 +202,9 @@ export function attachSocketServer(
         session.expiresAt <= new Date() ||
         isFamilyRevoked(session.familyId)
       )
-        throw new Error("Invalid session");
+        throw new HandshakeRejectedError("invalid_session");
       if (claims.expiresAt <= Date.now())
-        throw new Error("Expired access token");
+        throw new HandshakeRejectedError("expired_token");
       socket.data = {
         userId: claims.userId,
         sessionId: claims.sessionId,
@@ -180,14 +215,20 @@ export function attachSocketServer(
       sessionDeadlines.set(socket, session.expiresAt.getTime());
       next();
     } catch (error) {
-      // G3: the reason is one of our own two messages or a jose verification error; neither
-      // contains the token. The client only ever sees "unauthorized".
-      metrics.increment("auth.failures", { source: "socket_handshake" });
-      logger.warn({
-        event: "socket.auth_failed",
-        reason: error instanceof Error ? error.message : "unknown",
-      });
+      // G3: the log line carries a reason chosen by this function, never an error's message
+      // (the token can be anywhere in it). The client only ever sees "unauthorized".
+      if (error instanceof HandshakeRejectedError) {
+        metrics.increment("auth.failures", {
+          source: "socket_handshake",
+          code: error.reason,
+        });
+        logger.warn("socket.auth_failed", { reason: error.reason });
+      } else {
+        logger.error("socket.handshake_failed", errorFields(error));
+      }
       next(new Error("unauthorized"));
+    } finally {
+      end();
     }
   });
   io.on("connection", (socket) => {
@@ -198,20 +239,32 @@ export function attachSocketServer(
     armExpiryTimer(socket);
     // Register the send handler immediately so client emissions during async setup are not lost (N06).
     socket.on("message:send", (payload, ack) => {
-      void handleSend(socket, payload, ack);
+      tracked(
+        () => handleSend(socket, payload, ack),
+        () => refuseAck(ack),
+      );
     });
     socket.on("sync:heads", (ack) => {
-      void handleSyncHeads(socket, ack);
+      tracked(
+        () => handleSyncHeads(socket, ack),
+        () => refuseAck(ack),
+      );
     });
     // B3: the client swaps the access token of a live connection instead of reconnecting.
     socket.on("auth:refresh", (payload, ack) => {
-      void handleAuthRefresh(socket, payload, ack);
+      tracked(
+        () => handleAuthRefresh(socket, payload, ack),
+        () => refuseAck(ack),
+      );
     });
     socket.on("disconnect", () => {
       clearTimeout(expiryTimers.get(socket));
       forgetExpiryBucket(socket);
     });
-    void setupConnection(socket);
+    tracked(
+      () => setupConnection(socket),
+      () => socket.disconnect(true),
+    );
   });
 
   // Re-validates the session after the handshake, then joins rooms only after validation passes.
@@ -303,7 +356,7 @@ export function attachSocketServer(
     try {
       ack({ rooms: await listRoomHeads(socket.data.userId) });
     } catch (error) {
-      logger.error({ event: "socket.sync_heads_failed", err: error });
+      logger.error("socket.sync_heads_failed", errorFields(error));
       ack({
         error: {
           code: "INTERNAL_ERROR",
@@ -371,7 +424,7 @@ export function attachSocketServer(
       answer?.({ expiresAt: new Date(socket.data.expiresAt).toISOString() });
     } catch (error) {
       if (!(error instanceof AuthRefreshRejectedError)) {
-        logger.error({ event: "socket.auth_refresh_failed", err: error });
+        logger.error("socket.auth_refresh_failed", errorFields(error));
       }
       answer?.({
         error: {
@@ -490,7 +543,7 @@ export function attachSocketServer(
       } catch (error) {
         // The row is stored, so the sender gets a successful ack. Receivers recover through the
         // seq gap check, the periodic sync:heads comparison, or the sender's idempotent resend (B1).
-        logger.error({ event: "socket.broadcast_failed", err: error });
+        logger.error("socket.broadcast_failed", errorFields(error));
       }
       ack(result);
     } catch (error) {
@@ -532,7 +585,7 @@ export function attachSocketServer(
         });
         return;
       }
-      logger.error({ event: "socket.message_send_failed", err: error });
+      logger.error("socket.message_send_failed", errorFields(error));
       ack({
         error: {
           code: "INTERNAL_ERROR",

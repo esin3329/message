@@ -374,9 +374,12 @@ describe("message send idempotency (B1)", () => {
     expect(lines.map((line) => JSON.parse(line))).toEqual([
       expect.objectContaining({
         event: "socket.broadcast_failed",
-        err: expect.objectContaining({ type: "Error" }),
+        errorKind: "error",
       }),
     ]);
+    // Only the class is logged: neither the error message nor the message text.
+    expect(lines.join("")).not.toContain("injected broadcast failure");
+    expect(lines.join("")).not.toContain("lost broadcast");
     expect(await prisma.message.count({ where: { id: sent.id } })).toBe(1);
     // The receiver got nothing in real time.
     await new Promise((resolve) => setTimeout(resolve, 100));

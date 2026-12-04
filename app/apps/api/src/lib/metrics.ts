@@ -4,29 +4,53 @@ import { logger } from "./logger.js";
 // the numbers leave the process as periodic `metrics` log lines (see startMetricsReporter) that
 // a log pipeline can read. State is per process; with several instances, aggregate downstream.
 //
-// A series is a name plus optional labels. Label values MUST come from a small fixed set (error
-// codes, event names, outcomes) and never from user input, ids or free text: every distinct
-// label combination is a series that stays in memory.
+// Every metric must be defined before use, with an explicit unit; a histogram also declares its
+// bucket upper bounds in that unit. A name that was never defined, a label the definition does
+// not list, or a value that is not a finite number >= 0 is not recorded (it only increments
+// `metrics.rejected{reason}`), so a typo or a client-controlled label cannot create series.
 
-export type Labels = Record<string, string>;
+export type MetricUnit = "count" | "connections" | "ms" | "score";
+export type Labels = Readonly<Record<string, string>>;
+
+type Common = {
+  name: string;
+  unit: MetricUnit;
+  // The only label names this metric accepts.
+  labels?: readonly string[];
+  // Distinct label combinations kept for this metric (default 100); further ones are rejected.
+  maxSeries?: number;
+};
+export type MetricDefinition =
+  | (Common & { type: "counter" | "gauge" })
+  // `buckets` are inclusive upper bounds (`le`) in `unit`, strictly ascending. A value equal to
+  // a bound counts in that bucket: 200 is in `le=200`, 0.1 is in `le=0.1`.
+  | (Common & { type: "histogram"; buckets: readonly number[] });
+
 export type HistogramSnapshot = {
+  unit: MetricUnit;
   count: number;
-  sumMs: number;
+  sum: number;
   // Largest value since the previous snapshot.
-  maxMs: number;
-  // Cumulative counts: how many observations were <= each bound (ms), "+Inf" is the count.
+  max: number;
+  // Cumulative: observations <= each bound; "+Inf" equals count.
   buckets: Record<string, number>;
 };
 export type MetricsSnapshot = {
   counters: Record<string, number>;
   gauges: Record<string, number>;
   histograms: Record<string, HistogramSnapshot>;
+  units: Record<string, MetricUnit>;
+  rejected?: Record<string, number>;
 };
 
-const bucketBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
-// Upper bound on distinct series; further new series are dropped and counted instead of growing
-// memory without limit if a caller ever passes an unbounded label.
-const maxSeries = 500;
+const defaultMaxSeries = 100;
+const maxLabelValueLength = 64;
+type RejectReason =
+  | "unregistered"
+  | "wrong_type"
+  | "unknown_label"
+  | "invalid_value"
+  | "series_limit";
 
 function seriesKey(name: string, labels?: Labels): string {
   if (!labels) return name;
@@ -36,7 +60,9 @@ function seriesKey(name: string, labels?: Labels): string {
   return parts.length === 0 ? name : `${name}{${parts.join(",")}}`;
 }
 
-type Histogram = {
+const round = (value: number): number => Math.round(value * 1e6) / 1e6;
+
+type Series = {
   count: number;
   sum: number;
   windowMax: number;
@@ -44,98 +70,227 @@ type Histogram = {
 };
 
 export class Metrics {
-  readonly #counters = new Map<string, number>();
-  readonly #gauges = new Map<string, () => number>();
-  readonly #histograms = new Map<string, Histogram>();
-  #dropped = 0;
+  readonly #definitions = new Map<string, MetricDefinition>();
+  readonly #counters = new Map<string, Map<string, number>>();
+  readonly #gauges = new Map<string, Map<string, () => number>>();
+  readonly #histograms = new Map<string, Map<string, Series>>();
+  readonly #rejected = new Map<RejectReason, number>();
 
-  #canAdd(key: string, existing: Map<string, unknown>): boolean {
-    if (existing.has(key)) return true;
-    const total =
-      this.#counters.size + this.#gauges.size + this.#histograms.size;
-    if (total < maxSeries) return true;
-    this.#dropped += 1;
-    return false;
+  define(definition: MetricDefinition): void {
+    if (this.#definitions.has(definition.name))
+      throw new Error(`metric ${definition.name} is already defined`);
+    if (definition.type === "histogram") {
+      const { buckets } = definition;
+      const valid =
+        buckets.length > 0 &&
+        buckets.every(
+          (bound, index) =>
+            Number.isFinite(bound) &&
+            bound >= 0 &&
+            (index === 0 || bound > buckets[index - 1]!),
+        );
+      if (!valid)
+        throw new Error(
+          `metric ${definition.name}: buckets must be finite, >= 0 and strictly ascending`,
+        );
+    }
+    this.#definitions.set(definition.name, definition);
+  }
+
+  #reject(reason: RejectReason): undefined {
+    this.#rejected.set(reason, (this.#rejected.get(reason) ?? 0) + 1);
+    return undefined;
+  }
+
+  // Resolves the definition and the series key, or counts a rejection and returns undefined.
+  #series(
+    name: string,
+    type: MetricDefinition["type"],
+    store: Map<string, Map<string, unknown>>,
+    labels?: Labels,
+  ):
+    | { definition: MetricDefinition; key: string; map: Map<string, unknown> }
+    | undefined {
+    const definition = this.#definitions.get(name);
+    if (!definition) return this.#reject("unregistered");
+    if (definition.type !== type) return this.#reject("wrong_type");
+    const allowed = definition.labels ?? [];
+    for (const [label, value] of Object.entries(labels ?? {})) {
+      if (!allowed.includes(label) || value.length > maxLabelValueLength)
+        return this.#reject("unknown_label");
+    }
+    const key = seriesKey(name, labels);
+    let map = store.get(name);
+    if (!map) {
+      map = new Map();
+      store.set(name, map);
+    }
+    if (!map.has(key) && map.size >= (definition.maxSeries ?? defaultMaxSeries))
+      return this.#reject("series_limit");
+    return { definition, key, map };
   }
 
   increment(name: string, labels?: Labels, by = 1): void {
-    const key = seriesKey(name, labels);
-    if (!this.#canAdd(key, this.#counters)) return;
-    this.#counters.set(key, (this.#counters.get(key) ?? 0) + by);
+    if (!Number.isFinite(by) || by < 0) return this.#reject("invalid_value");
+    const found = this.#series(name, "counter", this.#counters, labels);
+    if (!found) return;
+    const map = found.map as Map<string, number>;
+    map.set(found.key, (map.get(found.key) ?? 0) + by);
   }
 
-  // Registers a gauge read at snapshot time (for example the current socket count).
+  // Registers the function a gauge series is read from at snapshot time.
   gauge(name: string, read: () => number, labels?: Labels): void {
-    const key = seriesKey(name, labels);
-    if (!this.#canAdd(key, this.#gauges)) return;
-    this.#gauges.set(key, read);
+    const found = this.#series(name, "gauge", this.#gauges, labels);
+    if (found) (found.map as Map<string, () => number>).set(found.key, read);
   }
 
-  removeGauge(name: string, labels?: Labels): void {
-    this.#gauges.delete(seriesKey(name, labels));
-  }
-
-  // Records a duration in milliseconds.
-  observe(name: string, valueMs: number, labels?: Labels): void {
-    const key = seriesKey(name, labels);
-    if (!this.#canAdd(key, this.#histograms)) return;
-    let histogram = this.#histograms.get(key);
-    if (!histogram) {
-      histogram = {
+  observe(name: string, value: number, labels?: Labels): void {
+    if (!Number.isFinite(value) || value < 0)
+      return this.#reject("invalid_value");
+    const found = this.#series(name, "histogram", this.#histograms, labels);
+    if (!found || found.definition.type !== "histogram") return;
+    const { buckets } = found.definition;
+    const map = found.map as Map<string, Series>;
+    let series = map.get(found.key);
+    if (!series) {
+      series = {
         count: 0,
         sum: 0,
         windowMax: 0,
-        buckets: bucketBoundsMs.map(() => 0),
+        buckets: buckets.map(() => 0),
       };
-      this.#histograms.set(key, histogram);
+      map.set(found.key, series);
     }
-    histogram.count += 1;
-    histogram.sum += valueMs;
-    histogram.windowMax = Math.max(histogram.windowMax, valueMs);
-    bucketBoundsMs.forEach((bound, index) => {
-      if (valueMs <= bound) histogram.buckets[index] += 1;
+    series.count += 1;
+    series.sum += value;
+    series.windowMax = Math.max(series.windowMax, value);
+    buckets.forEach((bound, index) => {
+      if (value <= bound) series.buckets[index]! += 1;
     });
   }
 
   snapshot(): MetricsSnapshot {
-    const histograms: Record<string, HistogramSnapshot> = {};
-    for (const [key, histogram] of this.#histograms) {
-      const buckets: Record<string, number> = {};
-      bucketBoundsMs.forEach((bound, index) => {
-        buckets[String(bound)] = histogram.buckets[index];
-      });
-      buckets["+Inf"] = histogram.count;
-      histograms[key] = {
-        count: histogram.count,
-        sumMs: Math.round(histogram.sum * 10) / 10,
-        maxMs: Math.round(histogram.windowMax * 10) / 10,
-        buckets,
-      };
-      histogram.windowMax = 0;
-    }
+    const units: Record<string, MetricUnit> = {};
+    for (const [name, definition] of this.#definitions)
+      units[name] = definition.unit;
+    const counters: Record<string, number> = {};
+    for (const map of this.#counters.values())
+      for (const [key, value] of map) counters[key] = value;
     const gauges: Record<string, number> = {};
-    for (const [key, read] of this.#gauges) gauges[key] = read();
-    const counters = Object.fromEntries(this.#counters);
-    if (this.#dropped > 0) counters["metrics.dropped_series"] = this.#dropped;
-    return { counters, gauges, histograms };
+    for (const map of this.#gauges.values())
+      for (const [key, read] of map) gauges[key] = read();
+    const histograms: Record<string, HistogramSnapshot> = {};
+    for (const [name, map] of this.#histograms) {
+      const definition = this.#definitions.get(name);
+      if (definition?.type !== "histogram") continue;
+      for (const [key, series] of map) {
+        const buckets: Record<string, number> = {};
+        definition.buckets.forEach((bound, index) => {
+          buckets[String(bound)] = series.buckets[index]!;
+        });
+        buckets["+Inf"] = series.count;
+        histograms[key] = {
+          unit: definition.unit,
+          count: series.count,
+          sum: round(series.sum),
+          max: round(series.windowMax),
+          buckets,
+        };
+        series.windowMax = 0;
+      }
+    }
+    return {
+      counters,
+      gauges,
+      histograms,
+      units,
+      ...(this.#rejected.size > 0
+        ? { rejected: Object.fromEntries(this.#rejected) }
+        : {}),
+    };
   }
 
+  // Clears recorded values and gauge readers; definitions stay (they are code, not state).
   reset(): void {
     this.#counters.clear();
     this.#gauges.clear();
     this.#histograms.clear();
-    this.#dropped = 0;
+    this.#rejected.clear();
   }
 }
 
 export const metrics = new Metrics();
+
+// Latency buckets in ms. 200 and 2500 are bounds because they are the Core Web Vitals
+// "good" thresholds for INP and LCP, so the same scale reads for server and client numbers.
+const latencyBucketsMs = [5, 10, 25, 50, 100, 200, 500, 1000, 2500, 5000];
+
+metrics.define({
+  type: "histogram",
+  name: "http.request_duration",
+  unit: "ms",
+  buckets: latencyBucketsMs,
+  labels: ["route"],
+});
+metrics.define({
+  type: "histogram",
+  name: "socket.event_duration",
+  unit: "ms",
+  buckets: latencyBucketsMs,
+  labels: ["event"],
+});
+metrics.define({
+  type: "counter",
+  name: "socket.acks",
+  unit: "count",
+  labels: ["event", "outcome"],
+});
+metrics.define({ type: "counter", name: "socket.connects", unit: "count" });
+metrics.define({
+  type: "counter",
+  name: "socket.disconnects",
+  unit: "count",
+  labels: ["reason"],
+});
+metrics.define({
+  type: "gauge",
+  name: "socket.connections",
+  unit: "connections",
+});
+metrics.define({
+  type: "counter",
+  name: "auth.failures",
+  unit: "count",
+  labels: ["source", "code"],
+});
+
+// E3: field Core Web Vitals. Bounds include the "good" and "poor" thresholds at the 75th
+// percentile: LCP 2500 / 4000 ms, INP 200 / 500 ms, CLS 0.1 / 0.25 (unitless score).
+metrics.define({
+  type: "histogram",
+  name: "web_vitals.lcp",
+  unit: "ms",
+  buckets: [500, 1000, 1500, 2000, 2500, 3000, 4000, 6000],
+});
+metrics.define({
+  type: "histogram",
+  name: "web_vitals.inp",
+  unit: "ms",
+  buckets: [50, 100, 150, 200, 300, 500, 1000],
+});
+metrics.define({
+  type: "histogram",
+  name: "web_vitals.cls",
+  unit: "score",
+  buckets: [0.01, 0.05, 0.1, 0.15, 0.25, 0.5, 1],
+});
 
 // Logs one `metrics` line per interval. Returns the function that stops it. The timer is
 // unref'd so it never keeps the process alive, and shutdown clears it explicitly.
 export function startMetricsReporter(intervalMs: number): () => void {
   if (intervalMs <= 0) return () => {};
   const timer = setInterval(() => {
-    logger.info({ event: "metrics", ...metrics.snapshot() });
+    logger.metrics(metrics.snapshot());
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);

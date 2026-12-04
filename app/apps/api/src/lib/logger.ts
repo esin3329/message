@@ -1,16 +1,25 @@
 import pino from "pino";
 import { env } from "./env.js";
+import type { MetricsSnapshot } from "./metrics.js";
 
 // G3: one structured JSON logger for the whole API. Every line is `{level, time, event, ...}`;
 // `event` is a dotted name (`http.request`, `socket.connect`, ...) so logs can be filtered
-// without parsing messages. Callers log through this module-level instance and pass context as
-// fields; do not cache `logger.child(...)` at import time, because a child keeps the level it
-// was created with and would ignore later `logger.level` changes.
+// without parsing messages.
 //
-// Privacy contract: message text, tokens, cookies, passwords and credentials never go into a
-// log field. Callers must not pass them; `redact` below is the second line of defence for the
-// well-known field names, not a license to log request or message objects wholesale.
-export const redactedPaths = [
+// Privacy contract. Safety does not come from scrubbing strings afterwards (no filter can tell
+// message text from a harmless word); it comes from what is allowed in at all:
+// - the API takes an event name and flat scalar fields, so an Error, a request, a socket or any
+//   other object cannot be handed over by accident;
+// - callers pass only values they chose themselves (constants, counts, server-generated ids,
+//   codes from the allow-lists in lib/codes.ts, `errorFields(error)` for failures) and never a
+//   message, token, cookie, password, username, address, header, URL or client-supplied id;
+// - `redact` below is only a backstop for well-known field names.
+export type LogFields = Readonly<
+  Record<string, string | number | boolean | null | undefined>
+>;
+export type LogLevel = "debug" | "info" | "warn" | "error" | "fatal";
+
+const redactedPaths = [
   "authorization",
   "cookie",
   "set-cookie",
@@ -19,18 +28,7 @@ export const redactedPaths = [
   "accessToken",
   "refreshToken",
   "text",
-  "*.authorization",
-  "*.cookie",
-  "*.set-cookie",
-  "*.password",
-  "*.token",
-  "*.accessToken",
-  "*.refreshToken",
-  "*.text",
-  'req.headers["authorization"]',
-  'req.headers["cookie"]',
-  'res.headers["set-cookie"]',
-] as const;
+];
 
 export type LogSink = (line: string) => void;
 
@@ -51,51 +49,37 @@ const destination = {
 // Tests stay quiet unless a test raises the level itself.
 const defaultLevel = process.env.NODE_ENV === "test" ? "silent" : "info";
 
-// Prisma validation and query errors embed the offending arguments (a message's text, a
-// username) after the first line of their message, and `stack` repeats the whole message. For
-// those only the first line is kept and the stack is dropped.
-const prismaErrorPrefix = "PrismaClient";
-
-export function serializeError(error: unknown): Record<string, unknown> {
-  if (!(error instanceof Error)) return { type: typeof error };
-  const code = "code" in error ? error.code : undefined;
-  const fromPrisma = error.name.startsWith(prismaErrorPrefix);
-  return {
-    type: error.name,
-    message: fromPrisma
-      ? (error.message.split("\n").find((line) => line.trim() !== "") ?? "")
-      : error.message,
-    ...(typeof code === "string" || typeof code === "number" ? { code } : {}),
-    ...(fromPrisma ? {} : { stack: error.stack }),
-  };
-}
-
-export const logger = pino(
+const base = pino(
   {
     level: env.LOG_LEVEL ?? defaultLevel,
     base: undefined,
     timestamp: pino.stdTimeFunctions.isoTime,
     formatters: { level: (label) => ({ level: label }) },
-    redact: { paths: [...redactedPaths], censor: "[redacted]" },
-    serializers: { err: serializeError },
-    // pino copies `err.message` into `msg` when a line has an `err` field and no message, which
-    // would bypass serializeError. Give those lines their event name as the message instead.
-    hooks: {
-      logMethod(args, method) {
-        const [fields] = args;
-        if (
-          args.length === 1 &&
-          typeof fields === "object" &&
-          fields !== null &&
-          "err" in fields
-        ) {
-          const event = "event" in fields ? fields.event : undefined;
-          method.apply(this, [fields, typeof event === "string" ? event : ""]);
-          return;
-        }
-        method.apply(this, args);
-      },
-    },
+    redact: { paths: redactedPaths, censor: "[redacted]" },
   },
   destination,
 );
+
+export type Logger = Record<
+  LogLevel,
+  (event: string, fields?: LogFields) => void
+> & {
+  level: string;
+  // The one nested payload the logger takes: a metrics snapshot (numbers and fixed names only).
+  metrics(snapshot: MetricsSnapshot): void;
+};
+
+export const logger: Logger = {
+  get level() {
+    return base.level;
+  },
+  set level(value: string) {
+    base.level = value;
+  },
+  debug: (event, fields) => base.debug({ ...fields, event }),
+  info: (event, fields) => base.info({ ...fields, event }),
+  warn: (event, fields) => base.warn({ ...fields, event }),
+  error: (event, fields) => base.error({ ...fields, event }),
+  fatal: (event, fields) => base.fatal({ ...fields, event }),
+  metrics: (snapshot) => base.info({ ...snapshot, event: "metrics" }),
+};

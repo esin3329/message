@@ -1,16 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { io as createSocketClient } from "socket.io-client";
 import app from "./app.js";
+import { Prisma } from "./generated/prisma/client.js";
 import { prisma } from "./lib/db.js";
-import { setShuttingDown } from "./lib/lifecycle.js";
+import { lifecycle } from "./lib/lifecycle.js";
 import { logger, setLogSink } from "./lib/logger.js";
 import { metrics } from "./lib/metrics.js";
+import { instrumentSocketServer } from "./ws/telemetry.js";
 import {
+  allowAllSends,
   cleanupTestData,
+  connectReady,
   createRoom,
   registerUser,
+  sendMessage,
+  startRealtime,
+  waitFor,
+  type TestRealtime,
 } from "./testing/harness.js";
 
-// G3: probes, the access log and the privacy contract of the log lines.
+// G3: probes, the access log and the privacy contract of every log line.
 
 type LogLine = Record<string, unknown> & { event?: string };
 
@@ -18,6 +27,15 @@ let lines: string[] = [];
 let previousLevel: string;
 function logged(): LogLine[] {
   return lines.map((line) => JSON.parse(line) as LogLine);
+}
+
+// A deferred promise: `release()` settles what `promise` was handed to.
+function deferred() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
 }
 
 beforeEach(() => {
@@ -31,7 +49,7 @@ beforeEach(() => {
 afterEach(async () => {
   logger.level = previousLevel;
   setLogSink(undefined);
-  setShuttingDown(false);
+  lifecycle.reopen();
   vi.restoreAllMocks();
   vi.useRealTimers();
   await cleanupTestData();
@@ -51,85 +69,187 @@ describe("/api/health and /api/ready", () => {
     expect((await app.request("/api/health")).status).toBe(200);
   });
 
-  it("is ready when SELECT 1 succeeds", async () => {
+  it("is ready when SELECT 1 succeeds, and the probe's work has ended", async () => {
     const response = await app.request("/api/ready");
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "ok" });
     expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(lifecycle.active()).toBe(0);
   });
 
   it("answers 503 with Retry-After and no cause when the database fails", async () => {
     vi.spyOn(prisma, "$queryRaw").mockRejectedValue(
-      new Error("secret-internal-path"),
+      new Error("synthetic-secret-internal-path"),
     );
     const response = await app.request("/api/ready");
     expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("5");
     const body = await response.text();
     expect(JSON.parse(body)).toEqual({ status: "unavailable" });
-    expect(body).not.toContain("secret-internal-path");
+    expect(body).not.toContain("synthetic-secret");
     expect(
       logged().find((line) => line.event === "ready.database_failed"),
-    ).toBeDefined();
+    ).toMatchObject({
+      errorKind: "error",
+    });
+    expect(lines.join("")).not.toContain("synthetic-secret");
   });
 
-  it("answers 503 when the database does not answer in time", async () => {
+  it("answers 503 on timeout and keeps the still-running query registered as work", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    vi.spyOn(prisma, "$queryRaw").mockReturnValue(
-      new Promise(() => {}) as never,
-    );
+    const query = deferred();
+    vi.spyOn(prisma, "$queryRaw").mockReturnValue(query.promise as never);
     const pending = app.request("/api/ready");
     await vi.advanceTimersByTimeAsync(2000);
     const response = await pending;
     expect(response.status).toBe(503);
     expect(response.headers.get("Retry-After")).toBe("5");
+    expect(await response.json()).toEqual({ status: "unavailable" });
+    // The response is out, the query is not finished: shutdown must still wait for it.
+    expect(lifecycle.active()).toBe(1);
+    let idle = false;
+    void lifecycle.whenIdle().then(() => {
+      idle = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(idle).toBe(false);
+    query.release();
+    await lifecycle.whenIdle();
+    expect(lifecycle.active()).toBe(0);
   });
 
-  it("reports shutting_down with Retry-After while liveness stays ok", async () => {
-    setShuttingDown(true);
+  it("reports shutting_down with Retry-After once shutdown started, without querying", async () => {
+    const query = vi.spyOn(prisma, "$queryRaw");
+    lifecycle.close();
     const ready = await app.request("/api/ready");
     expect(ready.status).toBe(503);
     expect(ready.headers.get("Retry-After")).toBe("5");
     expect(await ready.json()).toEqual({ status: "shutting_down" });
+    expect(query).not.toHaveBeenCalled();
     expect((await app.request("/api/health")).status).toBe(200);
+  });
+
+  it("answers shutting_down, not 200, when shutdown starts while the query runs", async () => {
+    const query = deferred();
+    const reached = deferred();
+    vi.spyOn(prisma, "$queryRaw").mockImplementation((() => {
+      reached.release();
+      return query.promise;
+    }) as never);
+    const pending = app.request("/api/ready");
+    await reached.promise;
+    lifecycle.close();
+    query.release();
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(await response.json()).toEqual({ status: "shutting_down" });
+    expect(lifecycle.active()).toBe(0);
+  });
+
+  it("answers shutting_down when shutdown starts while the query fails", async () => {
+    const query = deferred();
+    const reached = deferred();
+    vi.spyOn(prisma, "$queryRaw").mockImplementation((() => {
+      reached.release();
+      return query.promise.then(() => {
+        throw new Error("late failure");
+      });
+    }) as never);
+    const pending = app.request("/api/ready");
+    await reached.promise;
+    lifecycle.close();
+    query.release();
+    expect(await (await pending).json()).toEqual({ status: "shutting_down" });
+  });
+});
+
+describe("requests during shutdown", () => {
+  it("registers a request as work until its handler ended", async () => {
+    const user = await registerUser("track");
+    const reached = deferred();
+    const gate = deferred();
+    const original = prisma.session.findUnique.bind(prisma.session);
+    vi.spyOn(prisma.session, "findUnique").mockImplementation(((
+      ...args: Parameters<typeof original>
+    ) => {
+      reached.release();
+      return gate.promise.then(() => original(...args));
+    }) as never);
+    const pending = app.request("/api/rooms", {
+      headers: { Authorization: `Bearer ${user.accessToken}` },
+    });
+    await reached.promise;
+    expect(lifecycle.active()).toBe(1);
+    gate.release();
+    expect((await pending).status).toBe(200);
+    expect(lifecycle.active()).toBe(0);
+  });
+
+  it("refuses a new request with 503 and Retry-After once shutdown started", async () => {
+    const user = await registerUser("refuse");
+    const findUnique = vi.spyOn(prisma.session, "findUnique");
+    lifecycle.close();
+    const response = await app.request("/api/rooms", {
+      headers: { Authorization: `Bearer ${user.accessToken}` },
+    });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("5");
+    expect(response.headers.get("Connection")).toBe("close");
+    expect(await response.json()).toMatchObject({
+      error: { code: "SERVICE_UNAVAILABLE" },
+    });
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(lifecycle.active()).toBe(0);
   });
 });
 
 describe("request log", () => {
   it("logs one line per request with the matched route, status and duration", async () => {
-    const response = await app.request("/api/rooms/some-room-id/messages?q=x", {
-      headers: { "X-Request-Id": "client-id-1" },
-    });
+    const response = await app.request("/api/rooms/some-room-id/messages?q=x");
     expect(response.status).toBe(401);
-    expect(response.headers.get("X-Request-Id")).toBe("client-id-1");
     const requestLines = logged().filter(
       (line) => line.event === "http.request",
     );
     expect(requestLines).toHaveLength(1);
     expect(requestLines[0]).toMatchObject({
       level: "warn",
-      requestId: "client-id-1",
+      requestId: response.headers.get("X-Request-Id"),
       method: "GET",
       status: 401,
     });
-    expect(String(requestLines[0].route)).toContain(":");
-    expect(requestLines[0].route).not.toContain("some-room-id");
-    expect(requestLines[0].durationMs).toEqual(expect.any(Number));
+    expect(String(requestLines[0]!.route)).toContain(":");
+    expect(requestLines[0]!.route).not.toContain("some-room-id");
+    expect(requestLines[0]!.durationMs).toEqual(expect.any(Number));
   });
 
-  it("generates a request id when the client sends none or a malformed one", async () => {
-    const generated = await app.request("/api/health");
-    const malformed = await app.request("/api/health", {
-      headers: { "X-Request-Id": 'bad id"{"event":"forged"}' },
+  it("ignores a client-supplied request id and never logs it", async () => {
+    const chosen = "client-chosen-secret-id";
+    const response = await app.request("/api/health", {
+      headers: { "X-Request-Id": chosen },
     });
-    for (const response of [generated, malformed])
-      expect(response.headers.get("X-Request-Id")).toMatch(/^[0-9a-f-]{36}$/);
-    expect(logged().some((line) => line.event === "forged")).toBe(false);
+    const id = response.headers.get("X-Request-Id");
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(id).not.toBe(chosen);
+    expect(lines.join("")).not.toContain(chosen);
+    expect(
+      logged().find((line) => line.event === "http.request")?.requestId,
+    ).toBe(id);
   });
 
-  it("logs probes at debug and does not log unknown paths verbatim", async () => {
+  it("gives every request its own server-generated id", async () => {
+    const first = await app.request("/api/health");
+    const second = await app.request("/api/health");
+    expect(first.headers.get("X-Request-Id")).not.toBe(
+      second.headers.get("X-Request-Id"),
+    );
+  });
+
+  it("logs probes at debug, an odd method as other, and unknown paths as unmatched", async () => {
     await app.request("/api/health");
-    await app.request("/api/does-not-exist/secret-looking-segment");
+    await app.request("/api/does-not-exist/secret-looking-segment", {
+      method: "SECRET-METHOD",
+    });
     const requestLines = logged().filter(
       (line) => line.event === "http.request",
     );
@@ -137,11 +257,16 @@ describe("request log", () => {
       level: "debug",
       route: "/api/health",
     });
-    expect(requestLines[1]).toMatchObject({ status: 404, route: "unmatched" });
+    expect(requestLines[1]).toMatchObject({
+      status: 404,
+      route: "unmatched",
+      method: "other",
+    });
     expect(lines.join("")).not.toContain("secret-looking-segment");
+    expect(lines.join("").toLowerCase()).not.toContain("secret-method");
   });
 
-  it("counts authentication failures by code", async () => {
+  it("counts authentication failures by allow-listed code", async () => {
     await app.request("/api/rooms");
     await app.request("/api/rooms", {
       headers: { Authorization: "Bearer not-a-token" },
@@ -151,7 +276,17 @@ describe("request log", () => {
     });
   });
 
-  it("never writes credentials, cookies, message text or addresses", async () => {
+  it("records route durations with a unit and bucket bounds", async () => {
+    await app.request("/api/health");
+    const histogram =
+      metrics.snapshot().histograms["http.request_duration{route=/api/health}"];
+    expect(histogram).toMatchObject({ unit: "ms", count: 1 });
+    expect(Object.keys(histogram!.buckets)).toContain("200");
+  });
+});
+
+describe("privacy of log lines", () => {
+  it("never writes credentials, cookies, message text, addresses or client ids", async () => {
     const user = await registerUser("log");
     const roomId = await createRoom(user);
     lines = [];
@@ -161,6 +296,7 @@ describe("request log", () => {
         Cookie: "refresh=cookie-secret-value",
         "User-Agent": "agent-secret-value",
         "X-Forwarded-For": "203.0.113.77",
+        "X-Request-Id": "request-id-secret-value",
       },
     });
     await app.request("/api/auth/login", {
@@ -180,65 +316,219 @@ describe("request log", () => {
       "203.0.113.77",
       "nobody-secret-name",
       "password-secret-value",
+      "request-id-secret-value",
     ])
       expect(output).not.toContain(secret);
   });
 
-  it("logs unhandled errors with the request id and answers 500 without details", async () => {
+  const secret = "synthetic-secret-91c4";
+  function secretError(): Error {
+    return Object.assign(new Error(`${secret}-message text token cookie`), {
+      name: `${secret}-name`,
+      stack: `${secret}-stack`,
+      code: `${secret}-code`,
+      cause: `${secret}-cause`,
+    });
+  }
+
+  it("logs an unhandled error as a class only, with the server request id", async () => {
     const user = await registerUser("err");
-    vi.spyOn(prisma.session, "findUnique").mockRejectedValue(
-      new Error("boom-for-test"),
-    );
+    vi.spyOn(prisma.session, "findUnique").mockRejectedValue(secretError());
     lines = [];
     const response = await app.request("/api/rooms", {
-      headers: {
-        Authorization: `Bearer ${user.accessToken}`,
-        "X-Request-Id": "err-request",
-      },
+      headers: { Authorization: `Bearer ${user.accessToken}` },
     });
     expect(response.status).toBe(500);
-    expect(await response.text()).not.toContain("boom-for-test");
+    expect(await response.text()).not.toContain(secret);
+    expect(lines.join("")).not.toContain(secret);
     expect(
       logged().find((line) => line.event === "http.unhandled_error"),
-    ).toMatchObject({
+    ).toEqual({
       level: "error",
-      requestId: "err-request",
-      err: { type: "Error", message: "boom-for-test" },
+      time: expect.any(String),
+      event: "http.unhandled_error",
+      requestId: response.headers.get("X-Request-Id"),
+      errorKind: "error",
+    });
+  });
+
+  it("reduces a Prisma error to its kind and code", async () => {
+    const user = await registerUser("prisma");
+    vi.spyOn(prisma.session, "findUnique").mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError(
+        `${secret}\n{ data: { text: "${secret}" } }`,
+        { code: "P2034", clientVersion: "test" },
+      ),
+    );
+    lines = [];
+    await app.request("/api/rooms", {
+      headers: { Authorization: `Bearer ${user.accessToken}` },
+    });
+    expect(lines.join("")).not.toContain(secret);
+    expect(
+      logged().find((line) => line.event === "http.unhandled_error"),
+    ).toMatchObject({ errorKind: "prisma_known", errorCode: "P2034" });
+  });
+
+  describe("sockets", () => {
+    let realtime: TestRealtime;
+    beforeEach(async () => {
+      allowAllSends();
+      realtime = await startRealtime();
+    });
+    afterEach(async () => {
+      await realtime.close();
+    });
+
+    function connect(token: unknown) {
+      return createSocketClient(realtime.url, {
+        auth: { token },
+        reconnection: false,
+        transports: ["websocket"],
+      });
+    }
+
+    it("logs a handshake rejection as a fixed reason, never the token or an error message", async () => {
+      const bad = `${secret}-token`;
+      const socket = connect(bad);
+      await new Promise<void>((resolve) =>
+        socket.once("connect_error", () => resolve()),
+      );
+      socket.close();
+      expect(lines.join("")).not.toContain(secret);
+      expect(
+        logged().find((line) => line.event === "socket.auth_failed"),
+      ).toMatchObject({
+        reason: "invalid_token",
+      });
+      expect(metrics.snapshot().counters).toMatchObject({
+        "auth.failures{code=invalid_token,source=socket_handshake}": 1,
+      });
+    });
+
+    it("refuses a handshake once shutdown started, without touching the database", async () => {
+      const user = await registerUser("late");
+      const findUnique = vi.spyOn(prisma.session, "findUnique");
+      lifecycle.close();
+      const socket = connect(user.accessToken);
+      await new Promise<void>((resolve) =>
+        socket.once("connect_error", () => resolve()),
+      );
+      socket.close();
+      expect(findUnique).not.toHaveBeenCalled();
+      expect(lifecycle.active()).toBe(0);
+    });
+
+    it("reports a missing token as missing_token", async () => {
+      const socket = connect(undefined);
+      await new Promise<void>((resolve) =>
+        socket.once("connect_error", () => resolve()),
+      );
+      socket.close();
+      expect(
+        logged().find((line) => line.event === "socket.auth_failed"),
+      ).toMatchObject({
+        reason: "missing_token",
+      });
+    });
+
+    it("logs a database failure during the handshake as an error class only", async () => {
+      const user = await registerUser("hs");
+      vi.spyOn(prisma.session, "findUnique").mockRejectedValue(secretError());
+      lines = [];
+      const socket = connect(user.accessToken);
+      await new Promise<void>((resolve) =>
+        socket.once("connect_error", () => resolve()),
+      );
+      socket.close();
+      expect(lines.join("")).not.toContain(secret);
+      expect(
+        logged().find((line) => line.event === "socket.handshake_failed"),
+      ).toMatchObject({
+        level: "error",
+        errorKind: "error",
+      });
+      // A database failure is not an authentication failure.
+      expect(
+        Object.keys(metrics.snapshot().counters).filter((key) =>
+          key.startsWith("auth.failures"),
+        ),
+      ).toEqual([]);
+    });
+
+    it("logs a failed send as an error class and never the message text", async () => {
+      const user = await registerUser("send");
+      const roomId = await createRoom(user);
+      const socket = await connectReady(realtime.url, user);
+      const messageText = `${secret}-message-body`;
+      vi.spyOn(prisma, "$transaction").mockRejectedValue(secretError());
+      lines = [];
+      const ack = await sendMessage(socket, { roomId, text: messageText });
+      socket.close();
+      expect(ack).toMatchObject({ error: { code: "INTERNAL_ERROR" } });
+      expect(lines.join("")).not.toContain(secret);
+      expect(
+        logged().find((line) => line.event === "socket.message_send_failed"),
+      ).toMatchObject({
+        errorKind: "error",
+      });
+    });
+
+    it("measures acks with an allow-listed outcome and a unit", async () => {
+      const user = await registerUser("ack");
+      instrumentSocketServer(realtime.io);
+      const socket = await connectReady(realtime.url, user);
+      const ack = await sendMessage(socket, {
+        roomId: "no-such-room",
+        text: "hello",
+      });
+      socket.close();
+      expect(ack).toMatchObject({ error: { code: "ROOM_NOT_FOUND" } });
+      await waitFor(
+        () =>
+          "socket.acks{event=message:send,outcome=ROOM_NOT_FOUND}" in
+          metrics.snapshot().counters,
+      );
+      const snapshot = metrics.snapshot();
+      expect(
+        snapshot.histograms["socket.event_duration{event=message:send}"],
+      ).toMatchObject({
+        unit: "ms",
+        count: 1,
+      });
     });
   });
 });
 
-describe("logger redaction", () => {
-  it("keeps Prisma error arguments out of every field, msg included", () => {
-    const error = new Error(
-      '\nInvalid `prisma.message.create()` invocation:\n{ data: { text: "private words" } }',
-    );
-    error.name = "PrismaClientValidationError";
-    logger.error({ event: "test.prisma_error", err: error });
-    const [line] = logged();
-    expect(lines.join("")).not.toContain("private words");
-    expect(line).toMatchObject({
-      msg: "test.prisma_error",
-      err: { message: "Invalid `prisma.message.create()` invocation:" },
-    });
+describe("logger", () => {
+  it("writes the event name and flat fields, and a field cannot replace the event", () => {
+    logger.info("test.event", { count: 2, flag: true, event: "forged" });
+    expect(logged()).toEqual([
+      expect.objectContaining({
+        level: "info",
+        event: "test.event",
+        count: 2,
+        flag: true,
+      }),
+    ]);
   });
 
-  it("redacts well-known credential and message fields if a caller passes them", () => {
-    logger.info({
-      event: "test.redaction",
-      headers: { authorization: "Bearer abc", cookie: "refresh=abc" },
-      body: { password: "pw", text: "hello", token: "t" },
-      accessToken: "tok",
+  it("redacts well-known credential field names as a backstop", () => {
+    logger.info("test.redaction", {
+      authorization: "Bearer abc",
+      cookie: "refresh=abc",
+      password: "pw-value",
+      token: "t-value",
+      text: "hello-value",
     });
     const output = lines.join("");
     for (const secret of [
       "Bearer abc",
       "refresh=abc",
-      '"pw"',
-      "hello",
-      '"tok"',
+      "pw-value",
+      "t-value",
+      "hello-value",
     ])
       expect(output).not.toContain(secret);
-    expect(output).toContain("[redacted]");
   });
 });

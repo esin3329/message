@@ -1,6 +1,5 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { requestId } from "hono/request-id";
 import { cors } from "hono/cors";
 import { env } from "./lib/env.js";
 import { apiSecurityHeaders } from "./lib/securityHeaders.js";
@@ -10,13 +9,16 @@ import cspReport from "./routes/csp-report.js";
 import { allowedOrigins } from "./lib/constants.js";
 import rooms from "./routes/rooms.js";
 import health from "./routes/health.js";
-import { requestLog } from "./middleware/requestLog.js";
+import { requestId, requestLog } from "./middleware/requestLog.js";
+import { trackRequests } from "./middleware/trackRequests.js";
+import { errorFields } from "./lib/errorClass.js";
 import { logger } from "./lib/logger.js";
 
 const routes = new Hono()
-  // G3: request id first, then the access log, so every response (including CORS preflights and
-  // rate-limit rejections) carries X-Request-Id and is logged with its full duration.
-  .use("*", requestId())
+  // G3: request id first (generated here, never taken from the client), then the access log, so
+  // every response (including CORS preflights and rate-limit rejections) carries X-Request-Id
+  // and is logged with its full duration.
+  .use("*", requestId)
   .use("*", requestLog)
   .use(
     "*",
@@ -29,6 +31,8 @@ const routes = new Hono()
     }),
   )
   .use("*", apiSecurityHeaders(env))
+  // G3: from here on a request is work that shutdown waits for (and refuses once it started).
+  .use("*", trackRequests)
   .route("/api/csp-report", cspReport)
   .route("/api/auth", auth)
   .route("/api/rooms", rooms)
@@ -51,10 +55,9 @@ routes.onError((error, c) => {
       error.status,
     );
   }
-  logger.error({
-    event: "http.unhandled_error",
+  logger.error("http.unhandled_error", {
     requestId: c.get("requestId"),
-    err: error,
+    ...errorFields(error),
   });
   return c.json(errorBody("INTERNAL_ERROR", "서버 오류가 발생했습니다"), 500);
 });

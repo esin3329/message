@@ -3,7 +3,8 @@ import type { Server as HttpServer } from "node:http";
 import app from "./app.js";
 import { prisma } from "./lib/db.js";
 import { env } from "./lib/env.js";
-import { setShuttingDown } from "./lib/lifecycle.js";
+import { errorFields } from "./lib/errorClass.js";
+import { lifecycle } from "./lib/lifecycle.js";
 import { logger } from "./lib/logger.js";
 import { startMetricsReporter } from "./lib/metrics.js";
 import { setRealtimeServer } from "./lib/realtime.js";
@@ -15,17 +16,22 @@ import { attachSocketServer, type RealtimeServer } from "./ws/socket.js";
 const purgeIntervalMs = 60 * 60 * 1000;
 
 // B1: purge idempotency keys older than seven days, and C6: delete session rows more than a day
-// past expiry. Both run at startup and then hourly. Returns the function that stops the timers.
+// past expiry. Both run at startup and then hourly. A running purge is work the shutdown waits
+// for; once shutdown started no purge begins. Returns the function that stops the timers.
 function startPurgeJobs(): () => void {
   const jobs = [
-    { name: "message send key", run: purgeExpiredSendKeys },
-    { name: "expired session", run: purgeExpiredSessions },
+    { name: "message_send_key", run: purgeExpiredSendKeys },
+    { name: "expired_session", run: purgeExpiredSessions },
   ];
   const timers = jobs.map(({ name, run }) => {
     const tick = (): void => {
-      run().catch((error: unknown) => {
-        logger.error({ event: "purge.failed", job: name, err: error });
-      });
+      const end = lifecycle.begin();
+      if (!end) return;
+      run()
+        .catch((error: unknown) => {
+          logger.error("purge.failed", { job: name, ...errorFields(error) });
+        })
+        .finally(end);
     };
     tick();
     const timer = setInterval(tick, purgeIntervalMs);
@@ -38,9 +44,14 @@ function startPurgeJobs(): () => void {
 }
 
 export type ShutdownResult = {
-  // True when the timeout elapsed and remaining connections were cut instead of drained.
-  forced: boolean;
+  // True when every task finished and the database connection was closed inside the budget.
+  // False means the budget ran out: tasks may still be running (nothing was cancelled, because
+  // nothing here can cancel a database operation) and the database was NOT closed under them.
+  // The caller must end the process; installProcessHandlers does so with exit code 1.
+  completed: boolean;
   durationMs: number;
+  // Tasks still registered when the result was decided.
+  pendingWork: number;
 };
 
 export type ServerHandle = {
@@ -54,6 +65,7 @@ export type ServerHandle = {
 export type StartServerOptions = {
   // 0 asks the OS for a free port (tests); the real port is on the returned handle.
   port?: number;
+  // Budget for the whole shutdown (draining work and closing the database together).
   shutdownTimeoutMs?: number;
   metricsIntervalMs?: number;
 };
@@ -74,57 +86,82 @@ export async function startServer(
   });
   const io = attachSocketServer(httpServer);
   setRealtimeServer(io);
-  const telemetry = instrumentSocketServer(io);
+  instrumentSocketServer(io);
   const stopPurgeJobs = startPurgeJobs();
   const stopMetricsReporter = startMetricsReporter(
     options.metricsIntervalMs ?? env.METRICS_LOG_INTERVAL_MS,
   );
-  logger.info({ event: "server.listening", port });
+  logger.info("server.listening", { port });
 
-  // Order matters:
-  // 1. Readiness flips to 503 and the timers stop, so no new work is scheduled.
-  // 2. io.close() disconnects every socket (clients see "transport close" and reconnect on their
-  //    own, to another instance or back here after a restart) and closes the HTTP server, which
-  //    stops accepting connections and resolves once the in-flight requests ended.
-  // 3. Socket events that already started (a message being stored) finish and get their ack.
+  // Order matters, and one budget (`shutdownTimeoutMs`) covers all of it:
+  // 1. lifecycle.close() refuses new work everywhere (HTTP requests, socket handshakes and
+  //    events, purges) and flips /api/ready to 503; the timers stop.
+  // 2. io.close() disconnects every socket (clients see "transport close" and reconnect on
+  //    their own, to another instance or back here after a restart) and closes the listening
+  //    server, so no new connection is accepted.
+  // 3. Wait until every registered task has ended (a request still running, a message being
+  //    stored, a handshake or room setup, a purge, a readiness query that already timed out),
+  //    then until the HTTP server has closed its connections.
   // 4. Only then is the database closed, so nothing in flight loses its connection.
-  // If steps 2-3 outlast the timeout, the remaining connections are cut and the result says so.
+  // If the budget runs out in 3 or 4 the result says so and the database is left alone: the
+  // running operations cannot be cancelled, and closing Prisma under them would turn a slow
+  // shutdown into failed writes. The process handler then exits explicitly.
   async function runShutdown(reason: string): Promise<ShutdownResult> {
     const startedAt = performance.now();
-    logger.info({ event: "shutdown.start", reason });
-    setShuttingDown(true);
+    logger.info("shutdown.start", { reason });
+    lifecycle.close();
     stopPurgeJobs();
     stopMetricsReporter();
-    const closed = io.close();
-    httpServer.closeIdleConnections();
+
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<"timeout">((resolve) => {
+    const budget = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), shutdownTimeoutMs);
     });
-    const outcome = await Promise.race([
-      closed.then(() => telemetry.whenIdle()).then(() => "drained" as const),
-      deadline,
-    ]);
-    clearTimeout(timer);
-    const forced = outcome === "timeout";
-    if (forced) {
-      logger.warn({
-        event: "shutdown.forced",
-        timeoutMs: shutdownTimeoutMs,
-        inFlight: telemetry.inFlight(),
-      });
-      httpServer.closeAllConnections();
-      await closed;
-    }
+    const finish = (completed: boolean): ShutdownResult => {
+      clearTimeout(timer);
+      const result = {
+        completed,
+        durationMs: Math.round(performance.now() - startedAt),
+        pendingWork: lifecycle.active(),
+      };
+      if (completed) logger.info("shutdown.done", { reason, ...result });
+      else
+        logger.error("shutdown.incomplete", {
+          reason,
+          timeoutMs: shutdownTimeoutMs,
+          ...result,
+        });
+      return result;
+    };
+
+    const closed = io.close();
     setRealtimeServer(undefined);
-    try {
-      await prisma.$disconnect();
-    } catch (error) {
-      logger.error({ event: "shutdown.database_failed", err: error });
-    }
-    const durationMs = Math.round(performance.now() - startedAt);
-    logger.info({ event: "shutdown.done", reason, forced, durationMs });
-    return { forced, durationMs };
+    httpServer.closeIdleConnections();
+    const drained = (async () => {
+      await lifecycle.whenIdle();
+      // A connection that served a request while shutdown ran becomes idle only after its
+      // response was written, which is after the task ended, so idle ones are swept until the
+      // server has closed them all.
+      const sweep = setInterval(() => httpServer.closeIdleConnections(), 25);
+      try {
+        await closed;
+      } finally {
+        clearInterval(sweep);
+      }
+      return "drained" as const;
+    })();
+    if ((await Promise.race([drained, budget])) === "timeout")
+      return finish(false);
+
+    const disconnected = prisma.$disconnect().then(
+      () => "closed" as const,
+      (error: unknown) => {
+        logger.error("shutdown.database_failed", errorFields(error));
+        return "failed" as const;
+      },
+    );
+    const outcome = await Promise.race([disconnected, budget]);
+    return finish(outcome === "closed");
   }
 
   let shutdownPromise: Promise<ShutdownResult> | undefined;
@@ -139,13 +176,14 @@ export async function startServer(
 export type ProcessHooks = {
   process: NodeJS.EventEmitter;
   exit: (code: number) => void;
-  // Last resort if the shutdown itself hangs (for example a database that never closes).
+  // Last resort if the shutdown itself never returns.
   failsafeMs: number;
 };
 
-// G3: SIGINT and SIGTERM start a graceful shutdown and exit 0 (1 if connections had to be cut).
-// An uncaught exception or unhandled rejection is logged, shut down gracefully on a best-effort
-// basis, and exits 1, which is what Node's default would do minus the unlogged crash.
+// G3: SIGINT and SIGTERM start a graceful shutdown and exit 0 when it completed; an incomplete
+// shutdown (budget ran out) exits 1 explicitly, because that is the only way to stop work that
+// cannot be cancelled. An uncaught exception or unhandled rejection is logged as an error
+// class, shut down on a best-effort basis, and exits 1.
 export function installProcessHandlers(
   server: Pick<ServerHandle, "shutdown">,
   hooks: ProcessHooks = {
@@ -158,7 +196,7 @@ export function installProcessHandlers(
     const failsafe = setTimeout(() => hooks.exit(1), hooks.failsafeMs);
     failsafe.unref();
     server.shutdown(reason).then(
-      (result) => hooks.exit(failureCode ?? (result.forced ? 1 : 0)),
+      (result) => hooks.exit(failureCode ?? (result.completed ? 0 : 1)),
       () => hooks.exit(1),
     );
   };
@@ -166,11 +204,11 @@ export function installProcessHandlers(
     hooks.process.on(signal, () => stop(signal));
   }
   hooks.process.on("uncaughtException", (error: unknown) => {
-    logger.fatal({ event: "process.uncaught_exception", err: error });
+    logger.fatal("process.uncaught_exception", errorFields(error));
     stop("uncaughtException", 1);
   });
   hooks.process.on("unhandledRejection", (error: unknown) => {
-    logger.fatal({ event: "process.unhandled_rejection", err: error });
+    logger.fatal("process.unhandled_rejection", errorFields(error));
     stop("unhandledRejection", 1);
   });
 }
