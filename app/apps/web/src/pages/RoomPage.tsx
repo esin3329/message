@@ -6,7 +6,14 @@ import {
   useState,
   type ReactElement,
 } from "react";
-import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  hashKey,
+  skipToken,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { api } from "../api";
@@ -17,6 +24,7 @@ import {
 } from "../components/MessageBubble";
 import { ThemeToggle } from "../components/Inputs";
 import { useAuth } from "../hooks/AuthContext";
+import { useLoadMoreSentinel } from "../hooks/useLoadMoreSentinel";
 import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import { useFocusOnMount } from "../hooks/useFocusOnMount";
 import { planLiveMerge } from "../messageOrder";
@@ -29,7 +37,12 @@ import {
   subscribeSendConfirmed,
   useSendQueue,
 } from "../sendQueue";
-import type { ChatMessage, MessagePage, MessageSlice, RoomDetail } from "../types";
+import type {
+  ChatMessage,
+  MessagePage,
+  MessageSlice,
+  RoomDetail,
+} from "../types";
 
 // A message list entry: a stored row, the sender's own row that is still being delivered, or a
 // non-message marker (the B2 history boundary and the C4 unread divider).
@@ -40,7 +53,7 @@ type MessageRow =
       message: ChatMessage;
       delivery?: MessageDelivery;
     }
-  | { key: string; kind: "boundary" }
+  | { key: string; kind: "boundary"; boundary: SyncBoundary }
   | { key: string; kind: "unread" };
 
 export default function RoomPage(): ReactElement {
@@ -58,9 +71,11 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [isPrepending, setIsPrepending] = useState(false);
   const pendingPrependCount = useRef(0);
   const queue = useSendQueue();
-  // B2: set when a reconnect gap was too big to pull forward at once; the marker it renders
-  // loads the rest of the gap on demand.
-  const [boundary, setBoundary] = useState<SyncBoundary | null>(null);
+  const boundaryKey = ["message-boundaries", roomId] as const;
+  const { data: boundaries } = useQuery<SyncBoundary[]>({
+    queryKey: boundaryKey,
+    queryFn: skipToken,
+  });
   // C4: the read position of this visit; the unread divider sits above the first row past it.
   const [readSeq, setReadSeq] = useState<number | null>(null);
   // The entry position, frozen at arrival: the divider appears once per visit (above what was
@@ -72,35 +87,32 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const [renaming, setRenaming] = useState(false);
   const [roomNameDraft, setRoomNameDraft] = useState("");
   const [actionError, setActionError] = useState("");
-  // B1/B2: seq bookkeeping for this room. A live message that skips ahead, a sync:heads answer
-  // that is ahead of us, or a reconnect all end in an afterSeq read whose rows are handed to the
-  // same merge path as live messages, so the list shows each message exactly once.
-  const fetchSlice = async (
-    query: { afterSeq?: string; beforeSeq?: string; limit?: string },
-  ): Promise<MessageSlice> => {
-    const response = await api.api.rooms[":id"].messages.$get({
-      param: { id: roomId },
-      query,
-    });
-    if (!response.ok) throw new Error("메시지를 불러오지 못했습니다");
-    const slice = await response.json();
-    if (!("hasMore" in slice))
-      throw new Error("메시지 응답 형식이 올바르지 않습니다");
-    return slice;
-  };
-  const [seqSync] = useState(
-    () =>
-      new RoomSeqSync({
-        fetchAfter: async (afterSeq): Promise<MessageSlice> =>
-          fetchSlice({ afterSeq: String(afterSeq), limit: "100" }),
-        // B2: the large-gap path — newest rows first, then backwards below them.
-        fetchNewest: async (limit): Promise<MessageSlice> =>
-          fetchSlice({ limit: String(limit) }),
-        fetchBefore: async (beforeSeq, limit): Promise<MessageSlice> =>
-          fetchSlice({ beforeSeq: String(beforeSeq), limit: String(limit) }),
-        onBoundary: setBoundary,
-      }),
-  );
+  const [seqSync] = useState(() => {
+    const fetchSlice = async (cursor: {
+      afterSeq?: string;
+      beforeSeq?: string;
+    }): Promise<MessageSlice> => {
+      const response = await api.api.rooms[":id"].messages.$get({
+        param: { id: roomId },
+        query: { ...cursor, limit: "100" },
+      });
+      if (!response.ok) throw new Error("메시지를 불러오지 못했습니다");
+      const slice = await response.json();
+      if (!("hasMore" in slice))
+        throw new Error("메시지 응답 형식이 올바르지 않습니다");
+      return slice;
+    };
+    return new RoomSeqSync(
+      {
+        fetchAfter: (afterSeq) => fetchSlice({ afterSeq: String(afterSeq) }),
+        fetchNewest: () => fetchSlice({}),
+        fetchBefore: (beforeSeq) =>
+          fetchSlice({ beforeSeq: String(beforeSeq) }),
+        onBoundaries: (next) => queryClient.setQueryData(boundaryKey, next),
+      },
+      boundaries,
+    );
+  });
   const [liveMessage, setLiveMessage] = useState<{
     id: string;
     label: string;
@@ -108,16 +120,12 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   // C1: the room screen reads one room, not the whole list.
   const roomQuery = useQuery({
     queryKey: ["room", roomId],
-    queryFn: async (): Promise<RoomDetail> => {
+    queryFn: async (): Promise<RoomDetail | null> => {
       const response = await api.api.rooms[":id"].$get({
         param: { id: roomId },
       });
-      if (!response.ok)
-        throw new Error(
-          response.status === 404
-            ? "대화방을 찾을 수 없습니다"
-            : "대화방을 불러오지 못했습니다",
-        );
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error("대화방을 불러오지 못했습니다");
       return response.json();
     },
   });
@@ -125,15 +133,19 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const member = Boolean(room?.isMember);
   // C4: seed this visit's read position once, from the room detail.
   useEffect(() => {
-    if (!room || entryReadSet.current) return;
+    if (!room?.isMember || entryReadSet.current) return;
     entryReadSet.current = true;
-    const start = room.lastRead ? room.lastRead.seq : 0;
+    const start = room.lastReadSeq ?? 0;
     setEntryReadSeq(start);
     setReadSeq(start);
   }, [room]);
   const messagesQuery = useInfiniteQuery({
     queryKey: ["messages", roomId],
     enabled: member,
+    // Cached history survives visits and reconnects. B2 reconciles only the new range.
+    staleTime: Infinity,
+    refetchOnMount: false,
+    refetchOnReconnect: false,
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }): Promise<MessagePage> => {
       const response = await api.api.rooms[":id"].messages.$get({
@@ -149,8 +161,6 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       const page = await response.json();
       if (!("nextCursor" in page))
         throw new Error("메시지 응답 형식이 올바르지 않습니다");
-      // The newest row of the first page is the baseline for gap detection (B1).
-      if (pageParam === undefined) seqSync.init(page.messages[0]?.seq ?? 0);
       return page;
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
@@ -164,11 +174,13 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         .reverse()
         .flatMap((page) => page.messages.slice().reverse()) ?? [];
     const seen = new Set<string>();
-    return merged.filter((message) => {
-      if (seen.has(message.id)) return false;
-      seen.add(message.id);
-      return true;
-    });
+    return merged
+      .filter((message) => {
+        if (seen.has(message.id)) return false;
+        seen.add(message.id);
+        return true;
+      })
+      .sort((a, b) => a.seq - b.seq);
   }, [messagesQuery.data]);
   // The sender's own queued messages follow the stored ones: "sending"/"failed" entries, and
   // acked rows that the list does not show yet (they keep the stored id as key, so the bubble
@@ -221,134 +233,131 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     // sits above the first row that was unread on arrival; it does not come back for later
     // marks of this visit, so live messages do not make it flicker.
     const marked = [...listed];
-    if (boundary) {
+    for (const boundary of boundaries ?? []) {
       const index = marked.findIndex(
         (row) =>
-          row.kind === "message" && row.message.seq >= boundary.belowSeq,
+          row.kind === "message" && row.message.seq >= boundary.beforeSeq,
       );
       if (index >= 0)
-        marked.splice(index, 0, { key: `boundary:${boundary.belowSeq}`, kind: "boundary" });
+        marked.splice(index, 0, {
+          key: `boundary:${boundary.beforeSeq}`,
+          kind: "boundary",
+          boundary,
+        });
     }
-    if (
-      entryReadSeq >= 1 &&
-      readSeq !== null &&
-      readSeq <= entryReadSeq
-    ) {
+    if (readSeq !== null && readSeq <= entryReadSeq) {
       const index = marked.findIndex(
-        (row) => row.kind === "message" && row.message.seq > entryReadSeq,
+        (row) =>
+          row.kind === "message" &&
+          row.message.seq > entryReadSeq &&
+          row.message.senderId !== userId,
       );
-      if (index >= 0) marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
+      if (index >= 0)
+        marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
     return marked;
-  }, [messages, queue.items, roomId, userId, username, boundary, readSeq, entryReadSeq]);
+  }, [
+    messages,
+    queue.items,
+    roomId,
+    userId,
+    username,
+    boundaries,
+    readSeq,
+    entryReadSeq,
+  ]);
   const hasMore = Boolean(messagesQuery.hasNextPage);
   const fetchOlderPage = messagesQuery.fetchNextPage;
 
-  // 초기 이력 응답 전이나 refetch/fetchNextPage 진행 중에 수신된 실시간 메시지는 응답이 캐시를 덮어쓸 때 유실되므로 보관한다 (N04).
-  const pendingLive = useRef<ChatMessage[]>([]);
-  // 재연결 refetch 직전에만 동기 설정되는 보관 플래그. 일반 진행 상태는 이벤트 시점의
-  // queryClient.isFetching 동기 조회로 판정해, invalidate 호출과 live 수신이 같은 tick에
-  // 일어나도(렌더 미러가 아직 이전 값인 창) 유실되지 않게 한다 (N04).
-  const bufferingHistory = useRef(false);
+  // InfiniteQuery can still replace data while loading initial or older history (N04).
+  // Incremental sync merges into the current cache after any such write.
+  const pendingHistoryMerge = useRef<ChatMessage[]>([]);
+  const initialHeadSet = useRef(false);
   const updateMessages = useCallback(
-    (message: ChatMessage) => {
-      if (message.roomId !== roomId) return;
+    (batch: ChatMessage[]) => {
       const key = ["messages", roomId] as const;
-      const current = queryClient.getQueryData<{
-        pages: MessagePage[];
-        pageParams: (string | undefined)[];
-      }>(key);
-      // 캐시에 이미 있는 id는 목록·알림 모두 다시 적용하지 않는다.
-      const known =
-        current?.pages.some((page) =>
-          page.messages.some((item) => item.id === message.id),
-        ) ?? false;
-      if (known) return;
-      // fetchStatus 기준으로 판정한다. isFetching은 fetchStatus==='fetching'만 세므로
-      // retry 일시정지(paused)를 진행 중으로 보지 못하고, 그 사이 캐시에 직접 추가한 live가
-      // 재개된 이력 응답 snapshot에 덮어써져 유실된다 (N04).
-      const historyFetching =
-        bufferingHistory.current ||
-        queryClient.getQueryState(key)?.fetchStatus !== "idle";
-      if (!current || historyFetching) {
-        if (!pendingLive.current.some((item) => item.id === message.id)) {
-          pendingLive.current.push(message);
-          setLiveMessage({
-            id: message.id,
-            label: `${message.sender.username}: ${message.text}`,
-          });
-        }
+      const current = queryClient.getQueryData<InfiniteData<MessagePage>>(key);
+      if (
+        !current ||
+        loadingPrevious.current ||
+        queryClient.getQueryState(key)?.fetchStatus !== "idle"
+      ) {
+        pendingHistoryMerge.current.push(...batch);
         return;
       }
-      // 서버 페이지는 createdAt DESC, id DESC다. 최신 30건 밖에 남은 오래된 buffered
-      // live를 항상 pages[0] 맨 앞에 붙이면 최신 자리로 올라가고, 이미 알린 최신
-      // 메시지를 그 오래된 메시지로 다시 덮는다 (N11). 총순서 자리에 넣고, 캐시에
-      // 이미 있는 최신 메시지보다 오래된 경우에는 재공지하지 않는다.
-      const merged = planLiveMerge(current.pages, message);
-      if (merged.changed) {
-        queryClient.setQueryData<{
-          pages: MessagePage[];
-          pageParams: (string | undefined)[];
-        }>(key, (existing) => {
-          if (!existing) return existing;
-          const next = planLiveMerge(existing.pages, message);
-          if (!next.changed) return existing;
-          return { ...existing, pages: next.pages };
-        });
+
+      let pages = current.pages;
+      let announcement: ChatMessage | undefined;
+      let prepended = 0;
+      const oldestSeq = pages.reduce(
+        (oldest, page) =>
+          page.messages.reduce(
+            (seq, message) => Math.min(seq, message.seq),
+            oldest,
+          ),
+        Number.POSITIVE_INFINITY,
+      );
+      for (const message of batch) {
+        const merged = planLiveMerge(pages, message);
+        if (!merged.changed) continue;
+        pages = merged.pages;
+        if (merged.announce) announcement = message;
+        if (Number.isFinite(oldestSeq) && message.seq < oldestSeq)
+          prepended += 1;
       }
-      // 같은 문구의 연속 메시지도 알리도록 메시지 id를 함께 추적 (key 재마운트로 live region 갱신).
-      // 정산으로 들어온 오래된 메시지는 최신 알림을 유지한다 (N11).
-      if (merged.announce) {
+      if (pages === current.pages) return;
+      if (prepended) {
+        pendingPrependCount.current = prepended;
+        setIsPrepending(true);
+        setFirstItemIndex((index) => Math.max(1, index - prepended));
+      }
+      queryClient.setQueryData(key, { ...current, pages });
+      // Older recovered rows must not replace the latest announcement (N11).
+      if (announcement)
         setLiveMessage({
-          id: message.id,
-          label: `${message.sender.username}: ${message.text}`,
+          id: announcement.id,
+          label: `${announcement.sender.username}: ${announcement.text}`,
         });
-      }
     },
     [queryClient, roomId],
   );
-  // 진행 중인 이력 fetch가 없어진 시점에만 버퍼를 해제하고 병합한다. fetch 진행 중에 해제하면
-  // 이후 도착하는 live가 캐시에 직접 추가됐다가 응답 snapshot에 덮어써져 유실된다 (N04).
-  // data가 있는 종결 상태에서만 정산한다. 최종 오류처럼 data가 없는 상태에서 정산하면
-  // updateMessages가 캐시 부재로 같은 메시지를 다시 버퍼에 넣고 알림 state를 갱신해,
-  // 그 렌더가 observer options 이벤트를 유발하고 다시 정산을 부르는 루프가 된다 (N10).
+
   const settleHistoryBuffer = useCallback(() => {
     const key = ["messages", roomId] as const;
-    // paused도 아직 종결이 아니다. retry 재개 시 처음 캡처한 oldPages로 응답이 완성되므로,
-    // paused 사이에 정산해 캐시에 넣은 live는 그 snapshot에 덮어써져 유실된다 (N04).
-    if (queryClient.getQueryState(key)?.fetchStatus !== "idle") return;
-    if (!queryClient.getQueryData(key)) return;
-    bufferingHistory.current = false;
-    const buffered = pendingLive.current.splice(0);
-    for (const message of buffered) updateMessages(message);
-  }, [queryClient, roomId, updateMessages]);
-  // 캐시가 처음 생기는 순간과, 동일 snapshot이라 데이터 identity가 변하지 않은 refetch 완료
-  // 시점 모두에서 보관해 둔 실시간 메시지를 병합한다 (중복 검사는 updateMessages가 수행).
-  // fetch 플래그를 deps에 포함해야 structural sharing으로 data가 그대로인 완료 전환도 잡힌다 (N04).
-  useEffect(() => {
-    if (bufferingHistory.current) return;
-    if (!messagesQuery.data || pendingLive.current.length === 0) return;
-    const buffered = pendingLive.current.splice(0);
-    for (const message of buffered) updateMessages(message);
-  }, [
-    messagesQuery.data,
-    messagesQuery.isPending,
-    messagesQuery.isRefetching,
-    messagesQuery.isFetchingNextPage,
-    updateMessages,
-  ]);
+    // Paused queries may still overwrite the cache. An error without data must not
+    // put the same batch back into the buffer and trigger a cache event loop (N04/N10).
+    if (
+      loadingPrevious.current ||
+      queryClient.getQueryState(key)?.fetchStatus !== "idle"
+    )
+      return;
+    const current = queryClient.getQueryData<InfiniteData<MessagePage>>(key);
+    if (!current) return;
+    const buffered = pendingHistoryMerge.current.splice(0);
+    if (buffered.length) updateMessages(buffered);
+    if (initialHeadSet.current) return;
+    initialHeadSet.current = true;
+    const newest = current.pages.reduce(
+      (head, page) =>
+        page.messages.reduce(
+          (seq, message) => Math.max(seq, message.seq),
+          head,
+        ),
+      0,
+    );
+    seqSync.init(newest);
+  }, [queryClient, roomId, seqSync, updateMessages]);
 
-  // 어떤 경로의 refetch라도 완료되면 버퍼를 정산한다. join의 invalidate처럼 settle continuation이
-  // 직접 붙지 않는 refetch가 같은-snapshot 응답으로 다음 React commit 전에 끝나면, structural
-  // sharing으로 data identity와 fetch 플래그가 모두 그대로라 위 drain effect가 재실행되지 않고
-  // 버퍼가 미정산 상태로 남는다 (N04). 캐시 이벤트 구독은 렌더 여부와 무관하게 완료 전환을 잡는다.
-  // settleHistoryBuffer는 진행 중인 fetch가 있으면 early-return하므로 중복 호출은 안전하다.
   useEffect(() => {
+    seqSync.setDeliver(updateMessages);
     const hash = hashKey(["messages", roomId]);
-    return queryClient.getQueryCache().subscribe((event) => {
+    const offCache = queryClient.getQueryCache().subscribe((event) => {
       if (event.query.queryHash === hash) settleHistoryBuffer();
     });
-  }, [queryClient, roomId, settleHistoryBuffer]);
+    // A revisit can start with cached pages and never execute the initial query function.
+    settleHistoryBuffer();
+    return offCache;
+  }, [queryClient, roomId, seqSync, settleHistoryBuffer, updateMessages]);
 
   useEffect(() => {
     let cleanup = (): void => {};
@@ -366,22 +375,15 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       }) => {
         if (!active) return;
         const offMessages = onNewMessage((message) => {
-          if (message.roomId === roomId) seqSync.observe(message.seq);
-          updateMessages(message);
+          if (message.roomId === roomId) seqSync.receive(message);
         });
         const offHeads = onRoomHeads((heads) => {
           const head = heads.find((item) => item.roomId === roomId);
           if (head) seqSync.onHead(head.lastSeq);
         });
-        // B2: session:ready replaces the old reconnect refetch. The heads it carries are the
-        // anchor of an incremental afterSeq read, so reconnects cost O(gap), not O(pages).
         const offReady = onSessionReady((rooms) => {
-          const head = rooms.find((item) => item.roomId === roomId);
-          const state = queryClient.getQueryState(["messages", roomId]);
-          // A room whose history never loaded fetches its newest page directly; its top seq
-          // becomes the baseline, so no incremental read is needed here.
-          if (head && state && state.dataUpdatedAt > 0)
-            seqSync.onHead(head.lastSeq);
+          const head = rooms?.find((item) => item.roomId === roomId);
+          seqSync.onSessionReady(rooms ? (head?.lastSeq ?? 0) : null);
         });
         // C3: room lifecycle notices update the screen in place.
         const offUpdated = onRoomUpdated((update) => {
@@ -392,14 +394,15 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         });
         const offDeleted = onRoomDeleted((update) => {
           if (update.roomId !== roomId) return;
+          queryClient.setQueryData(["room", roomId], null);
           void queryClient.invalidateQueries({ queryKey: ["rooms"] });
           navigate("/rooms");
         });
         const offMembers = onMemberChanged((change) => {
           if (change.roomId !== roomId) return;
-          queryClient.setQueryData<RoomDetail>(["room", roomId], (current) =>
-            current ? { ...current, memberCount: change.memberCount } : current,
-          );
+          // A former owner's departure can also change the caller's role.
+          void queryClient.invalidateQueries({ queryKey: ["room", roomId] });
+          void queryClient.invalidateQueries({ queryKey: ["rooms"] });
         });
         cleanup = () => {
           offMessages();
@@ -414,18 +417,10 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     return () => {
       active = false;
       cleanup();
+      seqSync.onSessionReady(null);
     };
-  }, [
-    roomId,
-    updateMessages,
-    queryClient,
-    navigate,
-    seqSync,
-  ]);
+  }, [roomId, queryClient, navigate, seqSync]);
 
-  useEffect(() => {
-    seqSync.setDeliver(updateMessages);
-  }, [seqSync, updateMessages]);
   // Another account must never see or send this account's queued text.
   useEffect(() => {
     if (userId) keepSendQueueFor(userId);
@@ -436,10 +431,9 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     () =>
       subscribeSendConfirmed((message) => {
         if (message.roomId !== roomId) return;
-        seqSync.observe(message.seq);
-        updateMessages(message);
+        seqSync.receive(message);
       }),
-    [roomId, seqSync, updateMessages],
+    [roomId, seqSync],
   );
   useEffect(() => {
     if (!queue.items.some((item) => item.status === "sent")) return;
@@ -486,6 +480,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       );
       return;
     }
+    queryClient.setQueryData(["room", roomId], await response.json());
     setRenaming(false);
     setActionError("");
     await queryClient.invalidateQueries({ queryKey: ["rooms"] });
@@ -513,10 +508,6 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   const loadOlder = useCallback(async () => {
     if (loadingPrevious.current || !hasMore) return;
     loadingPrevious.current = true;
-    // Start buffering live messages synchronously, before the first render that mirrors
-    // isFetchingNextPage into the query state: a live message arriving in this window must
-    // not be appended to the cache directly, or the fetchNextPage snapshot clobbers it (N04).
-    bufferingHistory.current = true;
     setIsPrepending(true);
     try {
       const before = queryClient.getQueryData<{
@@ -551,7 +542,6 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
       }
     } finally {
       loadingPrevious.current = false;
-      // Release buffering and merge whatever arrived during the page fetch (N04).
       settleHistoryBuffer();
     }
   }, [hasMore, fetchOlderPage, queryClient, roomId, settleHistoryBuffer]);
@@ -584,8 +574,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const onVisibility = (): void =>
       setDocumentVisible(document.visibilityState === "visible");
     document.addEventListener("visibilitychange", onVisibility);
-    return () =>
-      document.removeEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, []);
   const lastMarkedSeq = useRef(0);
   useEffect(() => {
@@ -596,37 +585,58 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     const timer = window.setTimeout(() => {
       if (lastMarkedSeq.current >= seq) return;
       lastMarkedSeq.current = seq;
-      setReadSeq((current) => Math.max(current ?? 0, seq));
       void api.api.rooms[":id"].read
         .$put({ param: { id: roomId }, json: { messageId: id } })
-        .then((response) => {
-          if (response.ok) return;
-          // The position did not stick; let a later row retry the mark.
-          if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+        .then(async (response) => {
+          if (!response.ok) {
+            if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
+            return;
+          }
+          const mark = await response.json();
+          setReadSeq((current) =>
+            Math.max(current ?? 0, mark.lastReadSeq ?? seq),
+          );
+          queryClient.setQueryData<RoomDetail | null>(
+            ["room", roomId],
+            (current) =>
+              current && (current.lastReadSeq ?? 0) < (mark.lastReadSeq ?? 0)
+                ? { ...current, ...mark }
+                : current,
+          );
+          await queryClient.invalidateQueries({ queryKey: ["rooms"] });
         })
         .catch(() => {
           if (lastMarkedSeq.current === seq) lastMarkedSeq.current = 0;
         });
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [member, readSeq, atBottom, documentVisible, messages, roomId]);
+  }, [
+    member,
+    readSeq,
+    atBottom,
+    documentVisible,
+    messages,
+    roomId,
+    queryClient,
+  ]);
 
+  const roomError = roomQuery.error?.message ?? "대화방을 찾을 수 없습니다";
   useDocumentTitle(
     roomQuery.isPending
       ? "불러오는 중"
-      : room && user
+      : room && user && !roomQuery.isError
         ? room.name
-        : "대화방을 찾을 수 없습니다",
+        : roomError,
   );
   const headingRef = useFocusOnMount<HTMLHeadingElement>(!roomQuery.isPending);
 
   if (roomQuery.isPending)
     return <main className="loading-screen">대화방 불러오는 중…</main>;
-  if (!room || !user)
+  if (roomQuery.isError || !room || !user)
     return (
       <main className="loading-screen">
         <h1 ref={headingRef} tabIndex={-1}>
-          대화방을 찾을 수 없습니다.
+          {roomError}.
         </h1>
         <Link to="/rooms">목록으로</Link>
       </main>
@@ -771,7 +781,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
                 }}
                 itemContent={(_index, row) =>
                   row.kind === "boundary" ? (
-                    <BoundaryMarker onLoad={() => void seqSync.loadBoundaryChunk()} />
+                    <BoundaryMarker sync={seqSync} boundary={row.boundary} />
                   ) : row.kind === "unread" ? (
                     <div className="unread-divider" role="separator">
                       여기부터 안 읽음
@@ -835,18 +845,24 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   );
 }
 
-// B2: renders where the reconnect backfill stopped. Its visibility is the trigger that fills
-// the next window of the gap; when the gap closes the marker disappears.
-function BoundaryMarker({ onLoad }: { onLoad: () => void }): ReactElement {
-  const requested = useRef(false);
-  useEffect(() => {
-    if (requested.current) return;
-    requested.current = true;
-    onLoad();
-  }, [onLoad]);
+// The marker can be rendered by Virtuoso before it is visible in the scroll viewport.
+function BoundaryMarker({
+  sync,
+  boundary,
+}: {
+  sync: RoomSeqSync;
+  boundary: SyncBoundary;
+}): ReactElement {
+  const load = useCallback(() => {
+    void sync.loadBoundaryChunk(boundary);
+  }, [sync, boundary]);
+  const sentinel = useLoadMoreSentinel(load);
   return (
-    <div className="sync-boundary">
-      이 위에 더 오래된 메시지가 있습니다. 스크롤하면 불러옵니다…
+    <div className="sync-boundary" ref={sentinel}>
+      <p>여기 사이에 메시지가 더 있습니다</p>
+      <button type="button" className="quiet-button" onClick={load}>
+        이전 메시지 불러오기
+      </button>
     </div>
   );
 }

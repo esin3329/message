@@ -15,6 +15,7 @@ import {
   saveMessage,
 } from "../services/room.service.js";
 import type {
+  Ack,
   AuthRefreshResult,
   ChatMessage,
   ClientToServerEvents,
@@ -43,16 +44,17 @@ class SessionRevokedError extends Error {}
 // Thrown inside the send transaction when the sender is not a member of a live room (E1 moved
 // the membership read into the transaction; there is no earlier check outside it).
 class RoomForbiddenError extends Error {}
+class RoomNotFoundError extends Error {}
 // B3: the presented token does not belong to this connection's user and family, or its session
 // is not alive. The socket is disconnected after the error ack.
 class AuthRefreshRejectedError extends Error {}
 
 // E1: exclusion rooms replace the per-recipient checks the broadcast used to do. All three are
-// maintained synchronously — joins and leaves on the in-memory adapter need no await — so a
-// decision and the emit that must honor it cannot interleave (same guarantee the old checks gave).
+// maintained synchronously by the in-memory adapter. An async adapter such as Redis needs
+// the H1 redesign to preserve this boundary.
 const pendingRoom = "pending";
 const revokedRoom = "revoked";
-// A socket sits in `exp:<floor(expiresAt / 10s)>`. Every bucket whose start time has passed is
+// A socket sits in `exp:<ceil(expiresAt / 10s)>`. Every bucket whose start time has passed is
 // excluded, so a socket stops receiving up to 10s before its actual expiry (the safe direction)
 // and never receives anything after it, even if the disconnect timer is late.
 const expiryBucketMs = 10_000;
@@ -78,6 +80,11 @@ export type SocketServerOptions = {
   // Test seam: the clock the broadcast reads to decide which expiry buckets already started.
   // Production never passes it (Date.now).
   now?: () => number;
+  // Tests can hold a joined socket in pending while messages are sent.
+  onSetupStage?: (
+    socket: RealtimeSocket,
+    stage: "joined" | "postJoin",
+  ) => Promise<void>;
 };
 
 export function attachSocketServer(
@@ -97,13 +104,19 @@ export function attachSocketServer(
   const activeBuckets = new Map<number, number>();
   // The disconnect timer is a safety net for sockets that failed to re-authenticate (B3); the
   // broadcast already excludes expired sockets by bucket, so a late timer changes nothing.
-  const expiryTimers = new WeakMap<RealtimeSocket, ReturnType<typeof setTimeout>>();
+  const expiryTimers = new WeakMap<
+    RealtimeSocket,
+    ReturnType<typeof setTimeout>
+  >();
+  const sessionDeadlines = new WeakMap<RealtimeSocket, number>();
   const bucketOf = (expiresAt: number): number =>
-    Math.floor(expiresAt / expiryBucketMs);
+    Math.ceil(expiresAt / expiryBucketMs);
+  const expiryDeadline = (socket: RealtimeSocket): number =>
+    Math.min(socket.data.expiresAt, sessionDeadlines.get(socket) ?? Infinity);
 
   function joinExpiryBucket(socket: RealtimeSocket, expiresAt: number): void {
-    const bucket = bucketOf(expiresAt);
     socket.data.expiresAt = expiresAt;
+    const bucket = bucketOf(expiryDeadline(socket));
     socket.data.expBucket = bucket;
     socket.join(expiryRoom(bucket));
     activeBuckets.set(bucket, (activeBuckets.get(bucket) ?? 0) + 1);
@@ -123,7 +136,7 @@ export function attachSocketServer(
     clearTimeout(expiryTimers.get(socket));
     const timer = setTimeout(
       () => socket.disconnect(true),
-      Math.max(0, socket.data.expiresAt - Date.now()),
+      Math.max(0, expiryDeadline(socket) - Date.now()),
     );
     timer.unref();
     expiryTimers.set(socket, timer);
@@ -143,7 +156,8 @@ export function attachSocketServer(
         !session ||
         session.userId !== claims.userId ||
         session.revokedAt ||
-        session.expiresAt <= new Date()
+        session.expiresAt <= new Date() ||
+        isFamilyRevoked(session.familyId)
       )
         throw new Error("Invalid session");
       if (claims.expiresAt <= Date.now())
@@ -155,6 +169,7 @@ export function attachSocketServer(
         expiresAt: claims.expiresAt,
         validated: false,
       };
+      sessionDeadlines.set(socket, session.expiresAt.getTime());
       next();
     } catch {
       next(new Error("unauthorized"));
@@ -188,35 +203,18 @@ export function attachSocketServer(
   // A socket that fails validation is disconnected before it can receive any broadcast (F01).
   async function setupConnection(socket: RealtimeSocket): Promise<void> {
     try {
-      const session = await prisma.session.findUnique({
-        where: { id: socket.data.sessionId },
-        select: sessionSelect,
-      });
-      if (
-        !session ||
-        session.userId !== socket.data.userId ||
-        session.revokedAt ||
-        session.expiresAt <= new Date() ||
-        Date.now() >= socket.data.expiresAt
-      ) {
-        socket.disconnect(true);
-        return;
-      }
-      const memberships = await prisma.roomMember.findMany({
-        where: { userId: socket.data.userId, room: { deletedAt: null } },
-        select: {
-          roomId: true,
-          room: { select: { lastSeq: true } },
-        },
-      });
+      const initialHeads = await listRoomHeads(socket.data.userId);
       // Final check immediately before the first join: revocation or access expiry that landed
       // during the membership query must not leave the socket in any room (F01, N05).
       const finalCheck = await prisma.session.findUnique({
         where: { id: socket.data.sessionId },
-        select: { revokedAt: true, expiresAt: true },
+        select: sessionSelect,
       });
       if (
+        !socket.connected ||
         !finalCheck ||
+        finalCheck.userId !== socket.data.userId ||
+        finalCheck.familyId !== socket.data.familyId ||
         finalCheck.revokedAt ||
         finalCheck.expiresAt <= new Date() ||
         Date.now() >= socket.data.expiresAt ||
@@ -227,14 +225,22 @@ export function attachSocketServer(
       }
       socket.join(`user:${socket.data.userId}`);
       socket.join(`session:${socket.data.familyId}`);
-      for (const membership of memberships)
-        await socket.join(`conversation:${membership.roomId}`);
+      socket.join(initialHeads.map(({ roomId }) => `conversation:${roomId}`));
+      await options.onSetupStage?.(socket, "joined");
       // A revocation that landed between the final read and the join must still be caught.
-      const postJoin = await prisma.session.findUnique({
-        where: { id: socket.data.sessionId },
-        select: { revokedAt: true, expiresAt: true },
-      });
+      const [postJoin] = await Promise.all([
+        prisma.session.findUnique({
+          where: { id: socket.data.sessionId },
+          select: { revokedAt: true, expiresAt: true },
+        }),
+        options.onSetupStage?.(socket, "postJoin"),
+      ]);
+      // Read all heads together after joining. Messages saved before this read were excluded
+      // by pending, but are in these heads and in afterSeq. Messages saved after the snapshot
+      // while still pending are also picked up by afterSeq because the client does not cap it at H.
+      const currentHeads = await listRoomHeads(socket.data.userId);
       if (
+        !socket.connected ||
         !postJoin ||
         postJoin.revokedAt ||
         postJoin.expiresAt <= new Date() ||
@@ -244,17 +250,20 @@ export function attachSocketServer(
         socket.disconnect(true);
         return;
       }
+      // A concurrent leave/delete can invalidate the original list. Room routes also join or
+      // remove sockets through their user room while setup is in flight.
+      const currentRoomIds = new Set(currentHeads.map(({ roomId }) => roomId));
+      for (const { roomId } of initialHeads)
+        if (!currentRoomIds.has(roomId)) socket.leave(`conversation:${roomId}`);
+      const rooms = currentHeads.filter(({ roomId }) =>
+        socket.rooms.has(`conversation:${roomId}`),
+      );
       // E1/B2: leaving the pending room, becoming validated, and announcing the room heads are
       // one synchronous step, so the first broadcast the socket can receive is already after
       // `session:ready` and the client can anchor its incremental sync on it.
       socket.leave(pendingRoom);
       socket.data.validated = true;
-      socket.emit("session:ready", {
-        rooms: memberships.map(({ roomId, room }) => ({
-          roomId,
-          lastSeq: room.lastSeq,
-        })),
-      });
+      socket.emit("session:ready", { rooms });
     } catch {
       socket.disconnect(true);
     }
@@ -298,15 +307,19 @@ export function attachSocketServer(
     payload: unknown,
     ack: unknown,
   ): Promise<void> {
-    // A test may omit the ack callback; the swap still happens and the socket is dropped.
-    const answer: (result: AuthRefreshResult | {
-      error: { code: string; message: string };
-    }) => void =
+    const answer =
       typeof ack === "function"
-        ? (ack as (result: AuthRefreshResult | {
-            error: { code: string; message: string };
-          }) => void)
-        : () => undefined;
+        ? (ack as (result: Ack<AuthRefreshResult>) => void)
+        : undefined;
+    if (!socket.data.validated) {
+      answer?.({
+        error: {
+          code: "SESSION_SETUP_PENDING",
+          message: "연결 준비 중입니다. 잠시 후 다시 시도해 주세요",
+        },
+      });
+      return;
+    }
     let claims: VerifiedAccessToken;
     try {
       const parsed = authRefreshSchema.safeParse(payload);
@@ -324,22 +337,28 @@ export function attachSocketServer(
         session.userId !== socket.data.userId ||
         session.familyId !== socket.data.familyId ||
         session.revokedAt ||
-        session.expiresAt <= new Date()
+        session.expiresAt <= new Date() ||
+        claims.expiresAt <= Date.now()
       )
         throw new AuthRefreshRejectedError();
       // Same synchronous section as the swap: a revocation decided by now must not be overwritten.
       if (isFamilyRevoked(socket.data.familyId))
         throw new AuthRefreshRejectedError();
-      socket.data.sessionId = claims.sessionId;
-      forgetExpiryBucket(socket);
-      joinExpiryBucket(socket, claims.expiresAt);
-      armExpiryTimer(socket);
-      answer({ expiresAt: new Date(claims.expiresAt).toISOString() });
+      if (!socket.connected) return;
+      // A slower DB confirmation must not roll back a newer refresh on the same socket.
+      if (claims.expiresAt >= socket.data.expiresAt) {
+        socket.data.sessionId = claims.sessionId;
+        sessionDeadlines.set(socket, session.expiresAt.getTime());
+        forgetExpiryBucket(socket);
+        joinExpiryBucket(socket, claims.expiresAt);
+        armExpiryTimer(socket);
+      }
+      answer?.({ expiresAt: new Date(socket.data.expiresAt).toISOString() });
     } catch (error) {
       if (!(error instanceof AuthRefreshRejectedError)) {
         console.error("auth:refresh failed", error);
       }
-      answer({
+      answer?.({
         error: {
           code: "INVALID_SESSION",
           message: "세션을 갱신하지 못했습니다",
@@ -394,7 +413,10 @@ export function attachSocketServer(
         return;
       }
       // Access-token expiry is enforced at send time, not only via the disconnect timer (N05).
-      if (Date.now() >= socket.data.expiresAt) {
+      if (
+        Date.now() >= expiryDeadline(socket) ||
+        isFamilyRevoked(socket.data.familyId)
+      ) {
         ack({
           error: {
             code: "INVALID_SESSION",
@@ -404,9 +426,7 @@ export function attachSocketServer(
         socket.disconnect(true);
         return;
       }
-      // E1: the session and the membership are verified inside the write transaction — the only
-      // reads a send does. A revocation or a leave that lands before the write rolls the row back
-      // instead of persisting a dead session's message.
+      // E1: authorize inside the write transaction, with one query for both session and room.
       const { message } = await saveMessage(
         {
           roomId: parsed.data.roomId,
@@ -415,23 +435,32 @@ export function attachSocketServer(
           clientId: parsed.data.clientId,
         },
         async (tx) => {
-          const fresh = await tx.session.findUnique({
-            where: { id: socket.data.sessionId },
-            select: { revokedAt: true, expiresAt: true },
-          });
-          if (!fresh || fresh.revokedAt || fresh.expiresAt <= new Date())
+          const [fresh] = await tx.$queryRaw<
+            {
+              revokedAt: Date | null;
+              expiresAt: Date;
+              roomId: string | null;
+              isMember: number;
+            }[]
+          >`
+            SELECT s."revokedAt", s."expiresAt", r."id" AS "roomId", EXISTS (
+              SELECT 1 FROM "RoomMember" m
+              WHERE m."userId" = s."userId" AND m."roomId" = r."id"
+            ) AS "isMember"
+            FROM "Session" s
+            LEFT JOIN "Room" r ON r."id" = ${parsed.data.roomId} AND r."deletedAt" IS NULL
+            WHERE s."id" = ${socket.data.sessionId} AND s."userId" = ${socket.data.userId}
+          `;
+          if (
+            !fresh ||
+            fresh.revokedAt ||
+            fresh.expiresAt <= new Date() ||
+            Date.now() >= expiryDeadline(socket) ||
+            isFamilyRevoked(socket.data.familyId)
+          )
             throw new SessionRevokedError();
-          const membership = await tx.roomMember.findUnique({
-            where: {
-              roomId_userId: {
-                roomId: parsed.data.roomId,
-                userId: socket.data.userId,
-              },
-            },
-            select: { room: { select: { deletedAt: true } } },
-          });
-          if (!membership || membership.room.deletedAt)
-            throw new RoomForbiddenError();
+          if (!fresh.roomId) throw new RoomNotFoundError();
+          if (!fresh.isMember) throw new RoomForbiddenError();
         },
       );
       const result: ChatMessage = {
@@ -440,7 +469,9 @@ export function attachSocketServer(
         ...(parsed.data.clientId ? { clientId: parsed.data.clientId } : {}),
       };
       try {
-        await broadcast(message.roomId, result);
+        if (options.onBeforeBroadcast) await options.onBeforeBroadcast(result);
+        // Bucket selection, emit and ack run in one synchronous step (in-memory adapter only).
+        emitNow(message.roomId, result);
       } catch (error) {
         // The row is stored, so the sender gets a successful ack. Receivers recover through the
         // seq gap check, the periodic sync:heads comparison, or the sender's idempotent resend (B1).
@@ -456,6 +487,15 @@ export function attachSocketServer(
           },
         });
         socket.disconnect(true);
+        return;
+      }
+      if (error instanceof RoomNotFoundError) {
+        ack({
+          error: {
+            code: "ROOM_NOT_FOUND",
+            message: "대화방을 찾을 수 없습니다",
+          },
+        });
         return;
       }
       if (error instanceof RoomForbiddenError) {
@@ -495,19 +535,12 @@ export function attachSocketServer(
     const now = (options.now ?? Date.now)();
     const expiredBuckets: string[] = [];
     for (const bucket of activeBuckets.keys())
-      if (bucket * expiryBucketMs <= now)
+      if ((bucket - 1) * expiryBucketMs <= now)
         expiredBuckets.push(expiryRoom(bucket));
     io.to(`conversation:${roomId}`)
       .except([pendingRoom, revokedRoom, ...expiredBuckets])
       .emit("message:new", result);
   }
 
-  // The test seam may be async; production has no hook, so the emit stays in the caller's
-  // synchronous section and a revocation decided before it cannot slip past.
-  function broadcast(roomId: string, result: ChatMessage): void | Promise<void> {
-    const hook = options.onBeforeBroadcast?.(result);
-    if (hook instanceof Promise) return hook.then(() => emitNow(roomId, result));
-    emitNow(roomId, result);
-  }
   return io;
 }

@@ -19,6 +19,7 @@ import {
 import {
   allowAllSends,
   cleanupTestData,
+  connectOnSessionReady,
   connectReady,
   createRoom,
   expectMessage,
@@ -196,23 +197,37 @@ describe("receiver recovery of lost broadcasts (B1)", () => {
     ).lastSeq;
     let headsRequests = 0;
     let visible = true;
-    let current = await connectReady(realtime.url, bob);
+    const firstRead = Promise.withResolvers<void>();
+    const fetchSlice = async (query: string): Promise<MessageSlice> => {
+      const response = await getMessages(bob, roomId, query);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as SliceBody;
+      await afterRead?.();
+      firstRead.resolve();
+      return body;
+    };
     const sync = new RoomSeqSync({
-      fetchAfter: async (afterSeq): Promise<MessageSlice> => {
-        const response = await getMessages(
-          bob,
-          roomId,
-          `?afterSeq=${afterSeq}&limit=100`,
-        );
-        const body = (await response.json()) as SliceBody;
-        await afterRead?.();
-        return body;
-      },
+      fetchAfter: (afterSeq) => fetchSlice(`?afterSeq=${afterSeq}&limit=100`),
+      fetchNewest: () => fetchSlice("?limit=100"),
+      fetchBefore: (beforeSeq) =>
+        fetchSlice(`?beforeSeq=${beforeSeq}&limit=100`),
     });
-    sync.setDeliver((message) => {
-      if (!shown.has(message.id)) shown.set(message.id, message.seq);
+    sync.setDeliver((batch) => {
+      for (const message of batch) shown.set(message.id, message.seq);
     });
     sync.init(baseline);
+    const connectReceiver = async (): Promise<TestSocket> => {
+      const { socket, ready } = await connectOnSessionReady(realtime.url, bob);
+      socket.on("message:new", (message) => {
+        if (message.roomId === roomId) sync.receive(message);
+      });
+      socket.on("disconnect", () => sync.onSessionReady(null));
+      sync.onSessionReady(
+        ready.rooms.find((room) => room.roomId === roomId)!.lastSeq,
+      );
+      return socket;
+    };
+    let current = await connectReceiver();
     const poller = new HeadsPoller({
       isConnected: () => current.connected,
       isVisible: () => visible,
@@ -233,13 +248,7 @@ describe("receiver recovery of lost broadcasts (B1)", () => {
       const head = rooms.find((room) => room.roomId === roomId);
       if (head) sync.onHead(head.lastSeq);
     });
-    const attach = (socket: TestSocket): void => {
-      socket.on("message:new", (message) => {
-        sync.observe(message.seq);
-        if (!shown.has(message.id)) shown.set(message.id, message.seq);
-      });
-    };
-    attach(current);
+    await firstRead.promise;
     poller.update();
     cleanups.push(() => {
       poller.stop();
@@ -253,8 +262,7 @@ describe("receiver recovery of lost broadcasts (B1)", () => {
       reconnect: async () => {
         current.disconnect();
         poller.update();
-        current = await connectReady(realtime.url, bob);
-        attach(current);
+        current = await connectReceiver();
         poller.update();
       },
       visible: (value) => {
@@ -372,7 +380,7 @@ describe("receiver recovery of lost broadcasts (B1)", () => {
     expect(receiver.shown()).toEqual([first.id, second.id, injected!.id]);
   });
 
-  it("catches up after a reconnect through sync:heads and afterSeq", async () => {
+  it("catches up after a reconnect through session:ready and afterSeq", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const { roomId, sender } = await newRoom();
     const receiver = await startReceiver(roomId);

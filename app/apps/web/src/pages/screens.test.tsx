@@ -59,9 +59,16 @@ const roomDetail = {
   memberCount: 3,
   isMember: true,
   role: "member",
-  lastRead: null,
+  createdBy: null,
+  lastMessageAt: null,
+  unreadCount: 0,
+  lastReadMessageId: null,
+  lastReadSeq: null,
 };
-const rooms = { rooms: [roomDetail], nextCursor: null };
+const rooms = {
+  rooms: [{ ...roomDetail, lastMessage: null }],
+  nextCursor: null,
+};
 
 function renderApp(path: string): void {
   const queryClient = new QueryClient({
@@ -87,7 +94,11 @@ describe("화면별 제목과 포커스", () => {
     resetInitialScreenForTests();
     document.title = "모아 — 메시징";
     login.mockResolvedValue(undefined);
-    roomsGet.mockResolvedValue({ ok: true, json: async () => rooms });
+    roomsGet.mockImplementation(async ({ query }) => ({
+      ok: true,
+      json: async () =>
+        query.scope === "mine" ? rooms : { rooms: [], nextCursor: null },
+    }));
     roomGet.mockResolvedValue({ ok: true, json: async () => roomDetail });
     messagesGet.mockResolvedValue({
       ok: true,
@@ -116,7 +127,7 @@ describe("화면별 제목과 포커스", () => {
     expect(document.title).toBe("대화방 — 모아");
     expect(document.activeElement).toBe(listHeading);
 
-    await user.click(await screen.findByRole("link", { name: "열기" }));
+    await user.click(await screen.findByRole("link", { name: /^잡담방/ }));
     const roomHeading = await screen.findByRole("heading", {
       level: 1,
       name: "잡담방",
@@ -139,6 +150,30 @@ describe("화면별 제목과 포커스", () => {
     });
     expect(document.title).toBe("대화방을 찾을 수 없습니다 — 모아");
     await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+
+  it("미가입자는 방 상세에서 참여 안내를 본다", async () => {
+    roomGet.mockResolvedValue({
+      ok: true,
+      json: async () => ({ ...roomDetail, isMember: false, role: null }),
+    });
+    renderApp("/rooms/room-1");
+    expect(
+      await screen.findByRole("heading", { name: roomDetail.name }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "대화방 참여하기" }),
+    ).toBeTruthy();
+  });
+
+  it("조회 장애는 방이 없는 상태와 구별한다", async () => {
+    roomGet.mockResolvedValue({ ok: false, status: 503 });
+    renderApp("/rooms/room-1");
+    expect(
+      await screen.findByRole("heading", {
+        name: "대화방을 불러오지 못했습니다.",
+      }),
+    ).toBeTruthy();
   });
 
   it("방 정보를 불러오는 동안에는 '불러오는 중' 제목이다", () => {

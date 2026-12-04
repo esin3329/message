@@ -14,6 +14,7 @@ import type {
   ChatMessage,
   ClientToServerEvents,
   ServerToClientEvents,
+  SessionReady,
   SyncHeads,
 } from "../ws/events.js";
 import {
@@ -162,6 +163,23 @@ export async function connectReady(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error("socket never became ready");
+}
+
+export function connectOnSessionReady(
+  url: string,
+  user: TestUser,
+): Promise<{ socket: TestSocket; ready: SessionReady }> {
+  const socket: TestSocket = createSocketClient(url, {
+    auth: { token: user.accessToken },
+    reconnection: false,
+    transports: ["websocket"],
+    autoConnect: false,
+  });
+  return new Promise((resolve, reject) => {
+    socket.once("session:ready", (ready) => resolve({ socket, ready }));
+    socket.once("connect_error", reject);
+    socket.connect();
+  });
 }
 
 // Collects message:new events so tests can assert what a receiver was (not) sent.

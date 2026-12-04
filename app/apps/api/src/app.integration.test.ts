@@ -140,7 +140,7 @@ describe("SQLite-backed authentication and room access", () => {
       headers: { Authorization: `Bearer ${bob.accessToken}` },
     });
     expect(allowed.status).toBe(200);
-    const roomsResponse = await app.request("/api/rooms?mine=true", {
+    const roomsResponse = await app.request("/api/rooms?scope=mine", {
       headers: { Authorization: `Bearer ${bob.accessToken}` },
     });
     const listed = (await roomsResponse.json()) as {

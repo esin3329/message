@@ -1,272 +1,195 @@
 import type { ChatMessage } from "./types";
 
-// B1: receiver-side recovery of messages whose live broadcast never arrived. Framework-free so
-// the timing and ordering rules can be tested with a fake clock and a mock server.
-//
-// Three independent paths feed it: a live message whose seq skips ahead (gap), the periodic
-// sync:heads comparison (the last message of a room, which no later message can reveal), and a
-// reconnect, which triggers one sync:heads. All of them end in the same afterSeq read.
-
+// B1/B2: incremental recovery runs after the socket has joined the room. Live rows wait
+// alongside the read and are reconciled against the same per-room sequence.
 export type RoomHead = { roomId: string; lastSeq: number };
 export type MessageSlice = { messages: ChatMessage[]; hasMore: boolean };
-// B2: a reconnect gap too big to pull forward at once. Everything between the old cache and
-// belowSeq is known to exist but not loaded yet; the UI loads it on demand when the boundary
-// marker scrolls into view.
-export type SyncBoundary = { belowSeq: number };
+export type SyncBoundary = { afterSeq: number; beforeSeq: number };
 
 export const headsIntervalMs = 30_000;
 export const headsSetupRetryMs = 500;
 const headsSetupRetryLimit = 10;
-// Reads started by one trigger. Every extra round needs fresh input to still be behind, so
-// hitting the cap means the server keeps contradicting itself; the next trigger retries.
 const maxCatchUpRounds = 5;
-// B2: a gap larger than this is filled newest-first (500 rows) and the rest becomes a boundary.
 export const backfillThreshold = 500;
-export const backfillWindowSize = 500;
-// B2: one sync read fetches at most this many rows.
-export const syncSliceLimit = 100;
+const sliceLimit = 100;
 
 export type RoomSeqSyncDeps = {
-  // Reads one window of messages with seq > afterSeq, ascending (GET .../messages?afterSeq=).
   fetchAfter: (afterSeq: number) => Promise<MessageSlice>;
-  // B2 large-gap path. Both are provided by the app; older test setups may omit them, in which
-  // case every gap is filled forward regardless of size.
-  // Reads the newest rows of the room, ascending (GET .../messages?limit=).
-  fetchNewest?: (limit: number) => Promise<MessageSlice>;
-  // Reads the newest rows below beforeSeq, ascending (GET .../messages?beforeSeq=).
-  fetchBefore?: (beforeSeq: number, limit: number) => Promise<MessageSlice>;
-  // B2: reports the boundary so the UI can draw a marker and load the rest on demand.
-  onBoundary?: (boundary: SyncBoundary | null) => void;
+  fetchNewest: () => Promise<MessageSlice>;
+  fetchBefore: (beforeSeq: number) => Promise<MessageSlice>;
+  onBoundaries?: (boundaries: SyncBoundary[]) => void;
 };
 
 export class RoomSeqSync {
-  // Hands a recovered message to the message list; the list drops ids it already shows.
-  private deliver: (message: ChatMessage) => void = () => undefined;
-  // Until init() the room's baseline is unknown and observations are only remembered.
+  private deliver: (messages: ChatMessage[]) => void = () => undefined;
+  private contiguous: number | undefined;
   private ready = false;
-  // Everything with seq <= contiguous is known: shown, or confirmed absent (deleted) by the server.
-  private contiguous = 0;
-  // Seqs seen beyond contiguous + 1: something below them is still missing.
-  private readonly ahead = new Set<number>();
-  // Highest room head reported by sync:heads or session:ready.
+  private readOnReady = false;
+  private epoch = 0;
   private knownHead = 0;
-  // Highest seq ever delivered or observed (B2): the anchor for reads above a boundary.
-  private maxSeen = 0;
-  // B2: set when a too-big gap was filled newest-first; the region below is loaded on demand.
-  private boundary: SyncBoundary | null = null;
-  private running = false;
-  private loadingBoundary = false;
+  private readonly live = new Map<number, ChatMessage>();
+  private readingEpoch: number | undefined;
+  private readonly loadingBoundaries = new Set<number>();
 
-  constructor(private readonly deps: RoomSeqSyncDeps) {}
+  constructor(
+    private readonly deps: RoomSeqSyncDeps,
+    private boundaries: SyncBoundary[] = [],
+  ) {}
 
-  setDeliver(deliver: (message: ChatMessage) => void): void {
+  setDeliver(deliver: (messages: ChatMessage[]) => void): void {
     this.deliver = deliver;
   }
 
-  // The newest seq of the first history page; call once the initial history response arrives.
   init(topSeq: number): void {
-    if (this.ready) return;
-    this.ready = true;
+    if (this.contiguous !== undefined) return;
     this.contiguous = topSeq;
-    this.maxSeen = Math.max(this.maxSeen, topSeq);
     this.settle();
   }
 
-  // A seq arrived live (message:new) or through our own ack.
-  observe(seq: number): void {
-    this.maxSeen = Math.max(this.maxSeen, seq);
-    if (this.ready && seq <= this.contiguous) return;
-    this.ahead.add(seq);
-    if (this.ready) this.settle();
+  onSessionReady(lastSeq: number | null): void {
+    this.epoch += 1;
+    this.ready = lastSeq !== null;
+    this.readOnReady = this.ready;
+    this.knownHead = lastSeq ?? 0;
+    this.settle();
   }
 
-  // sync:heads or session:ready answered with this room's lastSeq. A gap within the backfill
-  // threshold is filled forward; a bigger one is filled newest-first with a boundary below it.
+  receive(message: ChatMessage): void {
+    this.live.set(message.seq, message);
+    this.settle();
+  }
+
   onHead(lastSeq: number): void {
-    this.knownHead = Math.max(this.knownHead, lastSeq);
     if (!this.ready) return;
-    if (
-      this.boundary === null &&
-      this.knownHead - this.contiguous > backfillThreshold &&
-      this.deps.fetchNewest &&
-      this.deps.fetchBefore
-    ) {
-      if (!this.running) void this.backfill();
-      return;
-    }
+    this.knownHead = Math.max(this.knownHead, lastSeq);
     this.settle();
   }
 
-  // B2: fills one window of the boundary when its marker scrolled into view. Returns whether a
-  // boundary is (still) active; when the last window closes the boundary disappears.
-  async loadBoundaryChunk(): Promise<boolean> {
-    if (!this.boundary || !this.deps.fetchBefore) return false;
-    if (this.loadingBoundary) return true;
-    this.loadingBoundary = true;
+  async loadBoundaryChunk(boundary: SyncBoundary): Promise<void> {
+    const { afterSeq, beforeSeq } = boundary;
+    const active = this.boundaries.find(
+      (current) =>
+        current.afterSeq === afterSeq && current.beforeSeq === beforeSeq,
+    );
+    if (!active || this.loadingBoundaries.has(afterSeq)) return;
+    this.loadingBoundaries.add(afterSeq);
+    const epoch = this.epoch;
     try {
-      const belowSeq = this.boundary.belowSeq;
-      const slice = await this.deps.fetchBefore(belowSeq, syncSliceLimit);
-      if (slice.messages.length === 0) {
-        // Nothing exists below the boundary: rows below the old cache were deleted.
-        this.clearBoundary();
-        return false;
-      }
-      let minSeq = belowSeq;
-      for (const message of slice.messages) {
-        this.note(message.seq);
-        this.deliver(message);
-        minSeq = Math.min(minSeq, message.seq);
-      }
-      if (minSeq <= this.contiguous + 1) this.clearBoundary();
-      else {
-        this.boundary = { belowSeq: minSeq };
-        this.deps.onBoundary?.(this.boundary);
-      }
-      return this.boundary !== null;
+      const slice = await this.deps.fetchBefore(beforeSeq);
+      if (epoch !== this.epoch) return;
+      const messages = slice.messages.filter(
+        (message) => message.seq > afterSeq,
+      );
+      if (messages.length) this.deliver(messages);
+      const oldest = slice.messages[0]?.seq;
+      this.boundaries = this.boundaries.flatMap((current) => {
+        if (current !== active) return [current];
+        if (!slice.hasMore || oldest === undefined || oldest <= afterSeq + 1)
+          return [];
+        return [{ afterSeq, beforeSeq: oldest }];
+      });
+      this.deps.onBoundaries?.(this.boundaries);
     } catch {
-      // The marker stays; scrolling or the next trigger tries again.
-      return true;
+      // Keep the marker so the user can try again.
     } finally {
-      this.loadingBoundary = false;
+      this.loadingBoundaries.delete(afterSeq);
     }
   }
 
-  private clearBoundary(): void {
-    this.boundary = null;
-    this.deps.onBoundary?.(null);
-    this.settle();
-  }
-
-  // Records a seq this sync itself delivered, so fold() can walk contiguous over it.
-  private note(seq: number): void {
-    this.maxSeen = Math.max(this.maxSeen, seq);
-    this.ahead.add(seq);
-  }
-
-  private fold(upTo: number): void {
-    this.contiguous = Math.max(this.contiguous, upTo);
-    for (const seq of this.ahead)
-      if (seq <= this.contiguous) this.ahead.delete(seq);
-    while (this.ahead.delete(this.contiguous + 1)) this.contiguous += 1;
-  }
-
-  // While a boundary is pending, only the region above the loaded block is this class's job;
-  // the region below it belongs to loadBoundaryChunk().
-  private get behindBoundary(): boolean {
-    return this.knownHead > this.maxSeen;
-  }
-
-  private get behind(): boolean {
-    return this.ahead.size > 0 || this.knownHead > this.contiguous;
+  // A read confirms the range through its last row and the head known when it began.
+  // After that, only consecutive live rows can advance the cursor. Keep any later rows
+  // buffered until the missing range has been read.
+  private publish(through: number, rows: ChatMessage[]): void {
+    const merged = new Map(rows.map((message) => [message.seq, message]));
+    while (this.live.has(through + 1)) through += 1;
+    for (const [seq, message] of this.live) {
+      if (seq > through) continue;
+      merged.set(seq, message);
+      this.live.delete(seq);
+    }
+    this.contiguous = through;
+    if (merged.size)
+      this.deliver([...merged.values()].sort((a, b) => a.seq - b.seq));
   }
 
   private settle(): void {
-    this.fold(this.contiguous);
-    if (this.boundary) {
-      if (this.behindBoundary && !this.running) void this.topUp();
+    if (
+      !this.ready ||
+      this.contiguous === undefined ||
+      this.readingEpoch === this.epoch
+    )
       return;
-    }
-    if (!this.behind) return;
-    if (!this.running) void this.catchUp();
+    if (!this.readOnReady) this.publish(this.contiguous, []);
+    if (
+      this.readOnReady ||
+      this.live.size > 0 ||
+      this.knownHead > this.contiguous
+    )
+      void this.catchUp();
   }
 
-  // B2: fills what was missed above the loaded block (a live message whose broadcast never
-  // arrived) without touching the boundary region below it.
-  private async topUp(): Promise<void> {
-    this.running = true;
-    try {
-      for (let round = 0; round < maxCatchUpRounds; round += 1) {
-        let after = this.maxSeen;
-        for (;;) {
-          const slice = await this.deps.fetchAfter(after);
-          for (const message of slice.messages) {
-            this.note(message.seq);
-            this.deliver(message);
-          }
-          const last = slice.messages.at(-1);
-          if (last) after = Math.max(after, last.seq);
-          if (!slice.hasMore) break;
-        }
-        this.maxSeen = Math.max(this.maxSeen, after);
-        if (!this.behindBoundary) return;
-      }
-    } catch {
-      // The next heads poll, reconnect, or live gap retries.
-    } finally {
-      this.running = false;
+  private async readForward(
+    after: number,
+    epoch: number,
+  ): Promise<ChatMessage[]> {
+    const rows: ChatMessage[] = [];
+    for (;;) {
+      const slice = await this.deps.fetchAfter(after);
+      if (epoch !== this.epoch) return [];
+      rows.push(...slice.messages);
+      const last = slice.messages.at(-1);
+      if (!slice.hasMore || !last || last.seq <= after) return rows;
+      after = last.seq;
     }
+  }
+
+  private async readNewest(epoch: number): Promise<ChatMessage[]> {
+    let slice = await this.deps.fetchNewest();
+    const rows: ChatMessage[] = [];
+    for (let fetched = 0; fetched < backfillThreshold; fetched += sliceLimit) {
+      if (epoch !== this.epoch) return [];
+      const oldest = slice.messages[0]?.seq;
+      rows.unshift(...slice.messages);
+      if (
+        !slice.hasMore ||
+        oldest === undefined ||
+        fetched + sliceLimit >= backfillThreshold
+      )
+        break;
+      slice = await this.deps.fetchBefore(oldest);
+    }
+    return rows;
   }
 
   private async catchUp(): Promise<void> {
-    this.running = true;
+    const epoch = this.epoch;
+    this.readingEpoch = epoch;
     try {
       for (let round = 0; round < maxCatchUpRounds; round += 1) {
-        // A head reported before the read is guaranteed to be inside what the read returns.
+        const after = this.contiguous ?? 0;
         const head = this.knownHead;
-        let after = this.contiguous;
-        for (;;) {
-          const slice = await this.deps.fetchAfter(after);
-          for (const message of slice.messages) {
-            this.note(message.seq);
-            this.deliver(message);
-          }
-          const last = slice.messages.at(-1);
-          if (last) after = Math.max(after, last.seq);
-          if (!slice.hasMore) break;
+        this.readOnReady = false;
+        const newest = head - after > backfillThreshold;
+        const rows = newest
+          ? await this.readNewest(epoch)
+          : await this.readForward(after, epoch);
+        if (epoch !== this.epoch) return;
+        const oldest = rows[0]?.seq;
+        if (newest && oldest !== undefined && oldest > after + 1) {
+          this.boundaries = [
+            ...this.boundaries,
+            { afterSeq: after, beforeSeq: oldest },
+          ];
+          this.deps.onBoundaries?.(this.boundaries);
         }
-        // The read returned every row above the old contiguous point, so seqs missing below
-        // `after` (or between the last row and the head) are deleted rows, not lost messages.
-        this.maxSeen = Math.max(this.maxSeen, after);
-        this.fold(Math.max(after, head));
-        if (!this.behind) return;
+        this.publish(Math.max(after, head, rows.at(-1)?.seq ?? 0), rows);
+        if (this.live.size === 0 && this.knownHead <= (this.contiguous ?? 0))
+          return;
       }
     } catch {
-      // The next heads poll, reconnect, or live gap retries; nothing else to do here.
+      // The next heads poll, session:ready or live gap can try again.
     } finally {
-      this.running = false;
-    }
-  }
-
-  // B2: fills a too-big gap newest-first — the newest 500 rows plus whatever arrived after the
-  // reported head — and leaves the older remainder as a boundary for the UI to load on demand.
-  private async backfill(): Promise<void> {
-    this.running = true;
-    try {
-      let minSeq = Number.POSITIVE_INFINITY;
-      let fetched = 0;
-      let hasMore = true;
-      const take = (slice: MessageSlice): void => {
-        for (const message of slice.messages) {
-          this.note(message.seq);
-          this.deliver(message);
-          minSeq = Math.min(minSeq, message.seq);
-        }
-        fetched += slice.messages.length;
-        hasMore = slice.hasMore;
-      };
-      take(await this.deps.fetchNewest!(syncSliceLimit));
-      while (
-        hasMore &&
-        fetched > 0 &&
-        fetched < backfillWindowSize &&
-        minSeq > this.contiguous + 1
-      ) {
-        take(await this.deps.fetchBefore!(minSeq, syncSliceLimit));
-      }
-      if (fetched === 0 || minSeq <= this.contiguous + 1) {
-        // Smaller than it looked (messages were deleted meanwhile): forward catchUp covers it.
-        this.settle();
-        return;
-      }
-      this.boundary = { belowSeq: minSeq };
-      this.deps.onBoundary?.(this.boundary);
-      // Messages that arrived above the head while backfilling were caught by live delivery;
-      // anything missed is topped up on the next settle().
-      this.settle();
-    } catch {
-      // The next heads poll, reconnect, or live gap retries.
-    } finally {
-      this.running = false;
+      if (this.readingEpoch === epoch) this.readingEpoch = undefined;
     }
   }
 }

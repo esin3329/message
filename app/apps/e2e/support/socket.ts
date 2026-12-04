@@ -10,6 +10,8 @@ export type SocketControl = {
   live: () => number;
   /** Connections the page has opened since tracking started (a reconnect adds one). */
   opened: () => number;
+  /** Successful auth:refresh acknowledgements on the WebSocket transport. */
+  refreshAcks: () => number;
   /** Closes the page's current WebSocket the way a dropped network would. */
   drop: () => Promise<void>;
   /** While on, `message:send` events never reach the server. */
@@ -31,6 +33,7 @@ const controls = new WeakMap<Page, SocketControl>();
 export async function trackRealtime(page: Page): Promise<SocketControl> {
   const open = new Set<WebSocketRoute>();
   let opened = 0;
+  let refreshAcks = 0;
   let current: WebSocketRoute | undefined;
   let sendsHeld = false;
   let repliesHeld = false;
@@ -40,19 +43,29 @@ export async function trackRealtime(page: Page): Promise<SocketControl> {
     current = route;
     route.onClose(() => open.delete(route));
     const server = route.connectToServer();
+    const refreshIds = new Set<string>();
     route.onMessage((message) => {
       if (sendsHeld && typeof message === "string" && isSend(message)) return;
+      if (typeof message === "string") {
+        const id = /^42(\d+)\["auth:refresh"/.exec(message)?.[1];
+        if (id) refreshIds.add(id);
+      }
       server.send(message);
     });
     server.onMessage((message) => {
       if (repliesHeld && typeof message === "string" && isReply(message))
         return;
+      if (typeof message === "string") {
+        const ack = /^43(\d+)\[\{"expiresAt":/.exec(message);
+        if (ack?.[1] && refreshIds.delete(ack[1])) refreshAcks += 1;
+      }
       route.send(message);
     });
   });
   const control: SocketControl = {
     live: () => open.size,
     opened: () => opened,
+    refreshAcks: () => refreshAcks,
     drop: async () => {
       if (!current) throw new Error("no WebSocket to drop");
       const route = current;
