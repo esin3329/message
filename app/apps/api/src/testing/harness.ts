@@ -7,7 +7,7 @@ import {
 } from "socket.io-client";
 import app from "../app.js";
 import { prisma } from "../lib/db.js";
-import { messageSendLimiter } from "../lib/rateLimit.js";
+import { rateLimits } from "../lib/rateLimit.js";
 import { setRealtimeServer } from "../lib/realtime.js";
 import type {
   Ack,
@@ -57,7 +57,9 @@ function post(path: string, body: unknown, accessToken?: string) {
 // The send limiter (D1: burst 10 per user) has its own tests; B1 tests send far more messages
 // than a real user could and must not depend on how fast they run.
 export function allowAllSends(): void {
-  vi.spyOn(messageSendLimiter, "consume").mockReturnValue({ allowed: true });
+  vi.spyOn(rateLimits.messageSend, "consume").mockReturnValue({
+    allowed: true,
+  });
 }
 
 export async function registerUser(label: string): Promise<TestUser> {
