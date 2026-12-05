@@ -5,6 +5,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
+import { logger } from "../lib/logger.js";
+import { metrics } from "../lib/metrics.js";
 import { env } from "../lib/env.js";
 import { allowedOrigins } from "../lib/constants.js";
 import { errorBody } from "../lib/errors.js";
@@ -200,22 +202,12 @@ const auth = new Hono<{ Variables: AuthVariables }>()
       );
     }
     if (result.grace) {
-      // The grace window replays a rotation, so who asked is the only signal that can tell a
-      // lost response from a stolen token afterwards (A1).
-      let address = "unknown";
-      try {
-        address = getConnInfo(c).remote.address ?? address;
-      } catch {
-        address = "unknown";
-      }
-      console.warn(
-        JSON.stringify({
-          event: "refresh.grace",
-          familyId: result.familyId,
-          ip: address,
-          userAgent: c.req.header("User-Agent") ?? "",
-        }),
-      );
+      // A1: the grace window replays a rotation. Only the fixed event and a counter are
+      // recorded; the address, User-Agent and session family are not, because they identify
+      // clients and sessions and the line is readable by everyone with log access. The server
+      // request id ties the line to its `http.request` entry.
+      metrics.increment("auth.refresh_grace");
+      logger.warn("refresh.grace", { requestId: c.get("requestId") });
     }
     putRefreshCookie(c, result.refreshToken);
     return c.json({
