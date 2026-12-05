@@ -2,21 +2,26 @@
 //
 //   node --import tsx/esm src/tools/web-vitals-p75.ts [--from-start] [--series] < api.log
 //
-// Input: the JSON log of ONE API instance, in time order. It is read as a stream; memory depends
-// on the number of metric series (a few dozen), not on the length of the log or the number of
-// restarts. Lines that are not `metrics` are ignored. Each `metrics` line carries `run` (random
-// per process start) and `seq`; the rules for restarts, duplicates, reversed or unidentified
-// lines and counters that go down are in lib/histogramWindow.ts and docs/web-vitals.md.
+// INPUT: the `metrics` lines of ONE process lifetime (one `run`), in time order, from a log
+// source you trust and have already split per instance and per restart. A second run id in the
+// input refuses it. The `run` id is text in a log, not proof of where the line came from.
+// Details, and what is not detectable, are in lib/histogramWindow.ts and docs/web-vitals.md.
+//
+// The input is read as a byte stream with a hard limit per line (lib/boundedLines.ts): a line
+// longer than 1 MiB is dropped while it is read (never buffered) and counted. Memory depends on
+// the number of metric series, not on the length of the log.
 //
 // By default the first snapshot is the baseline and only what came after counts; `--from-start`
-// counts it too (use it when the log begins at process start). `--series` reports every series
+// counts it too (the log begins at process start). `--series` reports every series
 // (`name{label=value}`) instead of every metric name.
 //
-// Output: a `#` summary line, then one line per metric: samples, the range of p75, an
-// interpolated estimate and the Core Web Vitals rating.
-// Exit status: 0 complete result, 3 some group was excluded (listed in the output), 2 the input
-// was refused (mixed instances, too many series) or holds no usable snapshot.
-import { createInterface } from "node:readline";
+// OUTPUT: a `#` summary line with what was processed and skipped, a `# complete=...` line, then
+// one line per metric: samples, the range of p75, an interpolated estimate and the Core Web
+// Vitals rating, or `excluded=<reason>` for a group whose differences are not a measurement.
+// EXIT STATUS: 0 complete; 3 a result was produced but it is INCOMPLETE (lines were lost:
+// oversized, unparsable, legacy, malformed, or missing from the seq sequence, or a group was
+// excluded); 2 the input was refused (second run, too many series) or holds no usable snapshot.
+import { BoundedLines } from "../lib/boundedLines.js";
 import { p75, rate } from "../lib/histogramQuantile.js";
 import { HistogramWindow, WindowError } from "../lib/histogramWindow.js";
 
@@ -26,52 +31,58 @@ const thresholds: Record<string, { good: number; poor: number }> = {
   "web_vitals.inp": { good: 200, poor: 500 },
   "web_vitals.cls": { good: 0.1, poor: 0.25 },
 };
-const maxLineLength = 1_048_576;
+const maxLineBytes = 1_048_576;
 
 const aggregator = new HistogramWindow({
   fromStart: process.argv.includes("--from-start"),
   bySeries: process.argv.includes("--series"),
 });
 
-try {
-  for await (const line of createInterface({ input: process.stdin })) {
-    if (line.length > maxLineLength) continue;
+const lines = new BoundedLines(maxLineBytes, {
+  line(text) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(line);
+      parsed = JSON.parse(text);
     } catch {
-      // Not JSON (startup banner, partial line): ignore.
-      continue;
+      aggregator.noteSkipped("unparsable");
+      return;
     }
     aggregator.feed(parsed);
-  }
+  },
+  oversized: () => aggregator.noteSkipped("oversized"),
+  bad: () => aggregator.noteSkipped("unparsable"),
+});
+
+try {
+  for await (const chunk of process.stdin) lines.push(chunk as Uint8Array);
+  lines.end();
 } catch (error) {
   if (!(error instanceof WindowError)) throw error;
   console.error(`error: ${error.code}: ${error.message}`);
   process.exit(2);
 }
 
-const { summary, groups } = aggregator.result();
+const { summary, groups, complete, reasons } = aggregator.result();
 const { skipped } = summary;
 console.log(
-  `# snapshots=${summary.snapshots} runs=${summary.runs} restarts=${summary.restarts} skipped: legacy=${skipped.legacy} malformed=${skipped.malformed} duplicate=${skipped.duplicate} out_of_order=${skipped.out_of_order}`,
+  `# snapshots=${summary.snapshots} gaps=${summary.gaps} ignored=${summary.ignored} skipped: legacy=${skipped.legacy} malformed=${skipped.malformed} oversized=${skipped.oversized} unparsable=${skipped.unparsable} duplicate=${skipped.duplicate} out_of_order=${skipped.out_of_order}`,
+);
+console.log(
+  `# complete=${complete}${complete ? "" : ` incomplete=${reasons.join(",")}`}`,
 );
 if (summary.snapshots === 0) {
   console.error("error: no usable metrics snapshot in the input");
   process.exit(2);
 }
-// Each restart loses the samples recorded after the previous run's last snapshot.
-const incomplete = summary.restarts > 0 ? "\tincomplete=restart-loss" : "";
-let excluded = false;
-for (const { name, histogram, excluded: reason } of groups) {
-  if (reason) {
-    excluded = true;
-    console.log(`${name}\texcluded=${reason}`);
+const marker = complete ? "" : "\tincomplete";
+for (const { name, histogram, excluded } of groups) {
+  if (excluded) {
+    console.log(`${name}\texcluded=${excluded}`);
     continue;
   }
   const result = p75(histogram);
   if (!result) {
-    console.log(`${name}\tsamples=0${incomplete}`);
+    console.log(`${name}\tsamples=0${marker}`);
     continue;
   }
   const limit = thresholds[name.split("{", 1)[0]!];
@@ -82,7 +93,7 @@ for (const { name, histogram, excluded: reason } of groups) {
   const estimate =
     result.estimate === undefined ? "n/a" : result.estimate.toFixed(3);
   console.log(
-    `${name}\tsamples=${result.count}\tp75 in ${range}\testimate=${estimate}\trating=${rating}${incomplete}`,
+    `${name}\tsamples=${result.count}\tp75 in ${range}\testimate=${estimate}\trating=${rating}${marker}`,
   );
 }
-process.exitCode = excluded ? 3 : 0;
+process.exitCode = complete ? 0 : 3;

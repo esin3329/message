@@ -4,28 +4,30 @@ import { HistogramWindow, WindowError } from "./histogramWindow.js";
 import type { HistogramSnapshot } from "./metrics.js";
 
 // A cumulative `metrics` histogram holding `count` samples, all of them <= 100 ms.
-function fast(
-  count: number,
-  extra: Record<string, number> = {},
-): HistogramSnapshot {
+function fast(count: number): HistogramSnapshot {
   return {
     unit: "ms",
     count,
     sum: count,
     max: 1,
-    buckets: {
-      "100": count,
-      "200": count,
-      "500": count,
-      "+Inf": count,
-      ...extra,
-    },
+    buckets: { "100": count, "200": count, "500": count, "+Inf": count },
+  };
+}
+
+// A histogram written by bucket: `le100` samples <= 100, `total` in all.
+function hist(le100: number, total: number): HistogramSnapshot {
+  return {
+    unit: "ms",
+    count: total,
+    sum: 0,
+    max: 0,
+    buckets: { "100": le100, "+Inf": total },
   };
 }
 
 type Series = Record<string, HistogramSnapshot>;
 
-function line(run: string, startedAt: number, seq: number, series: Series) {
+function line(run: string, seq: number, series: Series, startedAt = 1000) {
   return {
     event: "metrics",
     run,
@@ -39,6 +41,7 @@ function line(run: string, startedAt: number, seq: number, series: Series) {
 }
 
 const key = "client.send_ack_rtt{outcome=ok}";
+const other = "client.resync_gap_fill{outcome=ok}";
 
 function feedAll(window: HistogramWindow, lines: object[]): void {
   for (const entry of lines) window.feed(entry);
@@ -53,215 +56,272 @@ describe("window inside one run", () => {
   it("takes the first snapshot as the baseline and adds what came after", () => {
     const window = new HistogramWindow();
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 2, { [key]: fast(14) }),
-      line("a", 1000, 3, { [key]: fast(14) }),
-      line("a", 1000, 4, { [key]: fast(30) }),
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, { [key]: fast(14) }),
+      line("a", 3, { [key]: fast(14) }),
+      line("a", 4, { [key]: fast(30) }),
     ]);
     expect(total(window)).toBe(20);
-    expect(window.result().summary).toMatchObject({
-      snapshots: 4,
-      runs: 1,
-      restarts: 0,
-    });
+    expect(window.result()).toMatchObject({ complete: true, reasons: [] });
+    expect(window.result().summary.snapshots).toBe(4);
   });
 
   it("counts the first snapshot too with fromStart", () => {
     const window = new HistogramWindow({ fromStart: true });
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 2, { [key]: fast(14) }),
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, { [key]: fast(14) }),
     ]);
     expect(total(window)).toBe(14);
   });
 
   it("a series that first shows up after the baseline counts in full", () => {
     const window = new HistogramWindow();
-    feedAll(window, [
-      line("a", 1000, 1, {}),
-      line("a", 1000, 2, { [key]: fast(7) }),
-    ]);
+    feedAll(window, [line("a", 1, {}), line("a", 2, { [key]: fast(7) })]);
     expect(total(window)).toBe(7);
   });
 
-  it("ignores lines that are not metrics and everything outside web_vitals./client.", () => {
+  it("tells ordinary JSON log lines from lost ones", () => {
     const window = new HistogramWindow();
     feedAll(window, [
-      { event: "http.request" },
-      "text",
-      null,
-      line("a", 1000, 1, {
+      { event: "http.request", status: 200 },
+      { level: "info", message: "no event field" },
+      line("a", 1, {
         "http.request_duration{route=/x}": fast(5),
         [key]: fast(1),
       }),
-      line("a", 1000, 2, {
+      line("a", 2, {
         "http.request_duration{route=/x}": fast(9),
         [key]: fast(3),
       }),
     ]);
-    expect(window.result().groups.map((group) => group.name)).toEqual([
-      "client.send_ack_rtt",
-    ]);
+    const { summary, groups, complete } = window.result();
+    expect(summary.ignored).toBe(2);
+    expect(summary.skipped.unparsable).toBe(0);
+    expect(groups.map((group) => group.name)).toEqual(["client.send_ack_rtt"]);
+    expect(complete).toBe(true);
+  });
+
+  it("JSON that is not an object cannot be a log line: it counts as unparsable", () => {
+    const window = new HistogramWindow();
+    feedAll(window, ["text", 42, null, [1, 2]]);
+    expect(window.result().summary.skipped.unparsable).toBe(4);
+    expect(window.result().complete).toBe(false);
   });
 });
 
-describe("restarts are told by the run id, not by the numbers", () => {
-  // Run a counted 10 -> 20; run b restarts and counts 0 -> 20 -> 25 within its life.
-  function twoRuns(firstOfB: number, secondOfB: number): HistogramWindow {
-    const window = new HistogramWindow();
-    feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 2, { [key]: fast(20) }),
-      line("b", 2000, 1, { [key]: fast(firstOfB) }),
-      line("b", 2000, 2, { [key]: fast(secondOfB) }),
-    ]);
-    return window;
-  }
-
+describe("one run only: a second run refuses the whole input", () => {
   it.each([
-    ["a smaller count", 3, 8],
-    ["an EQUAL count", 20, 25],
-    ["a LARGER count", 31, 40],
-  ])(
-    "keeps the distribution across a restart that comes back with %s",
-    (_name, first, second) => {
-      const window = twoRuns(first, second);
-      // 10 from run a after its baseline, then everything run b counted (it started from zero).
-      expect(total(window)).toBe(10 + second);
-      expect(window.result().summary).toMatchObject({ runs: 2, restarts: 1 });
-    },
-  );
-
-  it("loses only what the old run counted after its last snapshot", () => {
-    // Run a really counted 25 by the time it died, but logged 20: those 5 are gone.
-    const window = twoRuns(0, 5);
-    expect(total(window)).toBe(10 + 5);
+    ["a smaller count", 3],
+    ["an EQUAL count", 20],
+    ["a LARGER count", 31],
+  ])("restart that comes back with %s", (_name, count) => {
+    const window = new HistogramWindow();
+    feedAll(window, [
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, { [key]: fast(20) }),
+    ]);
+    expect(() =>
+      window.feed(line("b", 1, { [key]: fast(count) }, 2000)),
+    ).toThrow(expect.objectContaining({ code: "second_run" }));
   });
 
-  it("is not fooled by many restarts", () => {
-    const window = new HistogramWindow({ fromStart: true });
-    for (let index = 1; index <= 500; index += 1)
-      feedAll(window, [
-        line(`r${index}`, index, 1, { [key]: fast(3) }),
-        line(`r${index}`, index, 2, { [key]: fast(4) }),
-      ]);
-    expect(total(window)).toBe(500 * 4);
-    expect(window.result().summary.restarts).toBe(499);
+  it("whatever the start times say, in any order", () => {
+    for (const startedAt of [500, 1000, 1500]) {
+      const window = new HistogramWindow();
+      window.feed(line("a", 1, { [key]: fast(1) }));
+      expect(() =>
+        window.feed(line("b", 1, { [key]: fast(1) }, startedAt)),
+      ).toThrow(WindowError);
+    }
+  });
+
+  it("interleaved instances are refused at the first foreign line", () => {
+    const window = new HistogramWindow();
+    window.feed(line("a", 1, { [key]: fast(10) }));
+    expect(() => window.feed(line("b", 1, { [key]: fast(11) }, 1001))).toThrow(
+      expect.objectContaining({ code: "second_run" }),
+    );
+  });
+
+  it("a malformed line of another run is only skipped, it never becomes the run", () => {
+    const window = new HistogramWindow();
+    window.feed(line("a", 1, { [key]: fast(10) }));
+    window.feed({ ...line("b", 1, { [key]: fast(11) }), seq: 0 });
+    window.feed(line("a", 2, { [key]: fast(12) }));
+    expect(total(window)).toBe(2);
+    expect(window.result().summary.skipped.malformed).toBe(1);
   });
 });
 
-describe("lines that do not fit are skipped and counted, never mixed in", () => {
-  it("skips a repeated seq and a reversed one", () => {
+describe("what is lost makes the result incomplete", () => {
+  it("duplicate and reversed lines are reported but lose nothing", () => {
     const window = new HistogramWindow();
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 3, { [key]: fast(15) }),
-      line("a", 1000, 3, { [key]: fast(15) }),
-      line("a", 1000, 2, { [key]: fast(12) }),
-      line("a", 1000, 4, { [key]: fast(18) }),
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, { [key]: fast(15) }),
+      line("a", 2, { [key]: fast(15) }),
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 3, { [key]: fast(18) }),
     ]);
     expect(total(window)).toBe(8);
-    expect(window.result().summary.skipped).toMatchObject({
-      duplicate: 1,
-      out_of_order: 1,
-    });
+    const { summary, complete } = window.result();
+    expect(summary.skipped).toMatchObject({ duplicate: 1, out_of_order: 1 });
+    expect(complete).toBe(true);
   });
 
-  it("skips lines without a run (written before this contract) and keeps the rest", () => {
+  it("a seq gap is counted and the result is incomplete, totals still add up", () => {
+    const window = new HistogramWindow();
+    feedAll(window, [
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 4, { [key]: fast(16) }),
+      line("a", 5, { [key]: fast(20) }),
+    ]);
+    const result = window.result();
+    expect(result.summary.gaps).toBe(2);
+    expect(result).toMatchObject({ complete: false, reasons: ["gaps"] });
+    expect(total(window)).toBe(10);
+  });
+
+  it("legacy lines (no run) are skipped and reported", () => {
     const window = new HistogramWindow();
     const legacy = { event: "metrics", histograms: { [key]: fast(999) } };
     feedAll(window, [
       legacy,
-      line("a", 1000, 1, { [key]: fast(10) }),
+      line("a", 1, { [key]: fast(10) }),
       legacy,
-      line("a", 1000, 2, { [key]: fast(12) }),
+      line("a", 2, { [key]: fast(12) }),
     ]);
     expect(total(window)).toBe(2);
+    expect(window.result()).toMatchObject({
+      complete: false,
+      reasons: ["legacy"],
+    });
     expect(window.result().summary.skipped.legacy).toBe(2);
   });
 
-  it("skips a whole line when any part of it is malformed", () => {
+  it("a whole line is dropped when any part of it is malformed", () => {
     const window = new HistogramWindow();
-    const broken = (patch: object) =>
-      line("a", 1000, 2, {
-        [key]: fast(50),
-        "client.resync_gap_fill{outcome=ok}": { ...fast(5), ...patch } as never,
-      });
+    const broken = (patch: Partial<HistogramSnapshot>) =>
+      line("a", 2, { [key]: fast(50), [other]: { ...fast(5), ...patch } });
     feedAll(window, [
-      line("a", 1000, 1, {
-        [key]: fast(10),
-        "client.resync_gap_fill{outcome=ok}": fast(1),
-      }),
+      line("a", 1, { [key]: fast(10), [other]: fast(1) }),
       broken({
         count: 5,
         buckets: { "100": 5, "200": 5, "500": 5, "+Inf": 4 },
       }),
       broken({ buckets: { "100": 5, "200": 3, "500": 5, "+Inf": 5 } }),
       broken({ buckets: { "100": -1, "200": 5, "500": 5, "+Inf": 5 } }),
-      broken({ buckets: { "100": "5", "200": 5, "500": 5, "+Inf": 5 } }),
+      broken({
+        buckets: { "100": "5" as never, "200": 5, "500": 5, "+Inf": 5 },
+      }),
       broken({
         count: 1.5,
         buckets: { "100": 1.5, "200": 1.5, "500": 1.5, "+Inf": 1.5 },
       }),
-      { ...line("a", 1000, 2, { [key]: fast(60) }), seq: 0 },
-      { ...line("a", 1000, 2, { [key]: fast(60) }), run: "" },
-      { ...line("a", 1000, 2, { [key]: fast(60) }), seq: undefined },
+      { ...line("a", 2, { [key]: fast(60) }), seq: 0 },
+      { ...line("a", 2, { [key]: fast(60) }), run: "" },
+      { ...line("a", 2, { [key]: fast(60) }), seq: undefined },
     ]);
-    // None of the broken lines reached the key that was fine in them.
+    // None of the broken lines reached the series that was fine in them.
     expect(total(window)).toBe(0);
     expect(window.result().summary.skipped.malformed).toBe(8);
+    expect(window.result().reasons).toContain("malformed");
   });
 
   it("a run id with another start time is malformed", () => {
     const window = new HistogramWindow();
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(1) }),
-      line("a", 9999, 2, { [key]: fast(50) }),
+      line("a", 1, { [key]: fast(1) }),
+      line("a", 2, { [key]: fast(50) }, 9999),
     ]);
     expect(total(window)).toBe(0);
     expect(window.result().summary.skipped.malformed).toBe(1);
   });
-});
 
-describe("instances mixed in one stream are refused", () => {
-  const interleaved = [
-    line("a", 1000, 1, { [key]: fast(10) }),
-    line("b", 2000, 1, { [key]: fast(11) }),
-  ];
-
-  it("a return to an earlier run", () => {
-    const window = new HistogramWindow();
-    feedAll(window, interleaved);
-    expect(() => window.feed(line("a", 1000, 2, { [key]: fast(12) }))).toThrow(
-      expect.objectContaining({ code: "mixed_runs" }),
-    );
-  });
-
-  it("another run that started at the same time or earlier", () => {
-    for (const startedAt of [1000, 999]) {
+  it("oversized and unparsable lines reported by the reader make it incomplete", () => {
+    for (const kind of ["oversized", "unparsable"] as const) {
       const window = new HistogramWindow();
-      window.feed(line("a", 1000, 1, { [key]: fast(10) }));
-      expect(() =>
-        window.feed(line("c", startedAt, 1, { [key]: fast(1) })),
-      ).toThrow(WindowError);
+      feedAll(window, [
+        line("a", 1, { [key]: fast(1) }),
+        line("a", 2, { [key]: fast(2) }),
+      ]);
+      expect(window.result().complete).toBe(true);
+      window.noteSkipped(kind);
+      expect(window.result()).toMatchObject({
+        complete: false,
+        reasons: [kind],
+      });
+      expect(window.result().summary.skipped[kind]).toBe(1);
     }
   });
+
+  it("does NOT claim to see a truncated tail or a missing head: that is undetectable", () => {
+    const full = [1, 2, 3, 4, 5].map((seq) =>
+      line("a", seq, { [key]: fast(seq * 10) }),
+    );
+    const truncated = new HistogramWindow();
+    feedAll(truncated, full.slice(0, 3));
+    const headCut = new HistogramWindow();
+    feedAll(headCut, full.slice(2));
+    for (const window of [truncated, headCut])
+      expect(window.result()).toMatchObject({ complete: true, reasons: [] });
+  });
 });
 
-describe("values that cannot be right exclude their group, not the others", () => {
-  it("a count that goes down inside a run", () => {
+describe("a difference that is no distribution excludes its group, not the others", () => {
+  it("[0,100] -> [10,100]: every counter grows, the difference is impossible", () => {
     const window = new HistogramWindow();
-    const other = "client.resync_gap_fill{outcome=ok}";
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10), [other]: fast(1) }),
-      line("a", 1000, 2, { [key]: fast(8), [other]: fast(2) }),
-      line("a", 1000, 3, { [key]: fast(30), [other]: fast(4) }),
+      line("a", 1, { [key]: hist(0, 100), [other]: fast(1) }),
+      line("a", 2, { [key]: hist(10, 100), [other]: fast(3) }),
+    ]);
+    const { groups, complete, reasons } = window.result();
+    expect(
+      groups.find((group) => group.name === "client.send_ack_rtt")?.excluded,
+    ).toBe("invalid_delta");
+    expect(
+      groups.find((group) => group.name === "client.resync_gap_fill")?.histogram
+        .count,
+    ).toBe(2);
+    expect(complete).toBe(false);
+    expect(reasons).toEqual(["excluded"]);
+  });
+
+  it("a smaller bound gaining more than a larger one", () => {
+    const window = new HistogramWindow();
+    const at = (a: number, b: number, count: number): HistogramSnapshot => ({
+      ...fast(count),
+      buckets: { "100": a, "200": b, "+Inf": count },
+    });
+    feedAll(window, [
+      line("a", 1, { [key]: at(5, 10, 10) }),
+      line("a", 2, { [key]: at(9, 11, 15) }),
+    ]);
+    expect(window.result().groups[0]!.excluded).toBe("invalid_delta");
+  });
+
+  it("stays excluded when later snapshots would be fine", () => {
+    const window = new HistogramWindow();
+    feedAll(window, [
+      line("a", 1, { [key]: hist(0, 100) }),
+      line("a", 2, { [key]: hist(10, 100) }),
+      line("a", 3, { [key]: hist(20, 130) }),
+    ]);
+    expect(window.result().groups[0]!.excluded).toBe("invalid_delta");
+  });
+
+  it("a count that goes down", () => {
+    const window = new HistogramWindow();
+    feedAll(window, [
+      line("a", 1, { [key]: fast(10), [other]: fast(1) }),
+      line("a", 2, { [key]: fast(8), [other]: fast(2) }),
+      line("a", 3, { [key]: fast(30), [other]: fast(4) }),
     ]);
     const { groups } = window.result();
     expect(
       groups.find((group) => group.name === "client.send_ack_rtt")?.excluded,
     ).toBe("counter_decrease");
-    // Later growth does not revive it.
     expect(
       groups.find((group) => group.name === "client.resync_gap_fill"),
     ).toMatchObject({
@@ -272,8 +332,8 @@ describe("values that cannot be right exclude their group, not the others", () =
   it("a bucket that goes down while the count does not", () => {
     const window = new HistogramWindow();
     feedAll(window, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 2, {
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, {
         [key]: {
           ...fast(10),
           buckets: { "100": 5, "200": 10, "500": 10, "+Inf": 10 },
@@ -283,55 +343,45 @@ describe("values that cannot be right exclude their group, not the others", () =
     expect(window.result().groups[0]!.excluded).toBe("counter_decrease");
   });
 
-  it("bucket bounds that change inside a run or between runs", () => {
+  it("bucket bounds that change inside the run", () => {
     const changed = {
       ...fast(10),
       buckets: { "50": 10, "100": 10, "+Inf": 10 },
     };
-    const inRun = new HistogramWindow();
-    feedAll(inRun, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("a", 1000, 2, { [key]: changed }),
+    const window = new HistogramWindow();
+    feedAll(window, [
+      line("a", 1, { [key]: fast(10) }),
+      line("a", 2, { [key]: changed }),
     ]);
-    expect(inRun.result().groups[0]!.excluded).toBe("schema_changed");
-
-    const betweenRuns = new HistogramWindow({ fromStart: true });
-    feedAll(betweenRuns, [
-      line("a", 1000, 1, { [key]: fast(10) }),
-      line("b", 2000, 1, { [key]: changed }),
-    ]);
-    expect(betweenRuns.result().groups[0]!.excluded).toBe("schema_changed");
+    expect(window.result().groups[0]!.excluded).toBe("schema_changed");
   });
 });
 
 describe("bounded memory and group limits", () => {
-  function sizeAfter(snapshots: number, restartEvery: number): number {
+  function sizeAfter(snapshots: number): number {
     const window = new HistogramWindow({ fromStart: true });
-    for (let index = 1; index <= snapshots; index += 1) {
-      const run = Math.ceil(index / restartEvery);
-      const seq = index - (run - 1) * restartEvery;
+    for (let seq = 1; seq <= snapshots; seq += 1)
       window.feed(
-        line(`run-${run}`, run, seq, {
+        line("a", seq, {
           [key]: fast(seq),
           "web_vitals.lcp{page=room}": fast(seq),
         }),
       );
-    }
     return serialize(window).length;
   }
 
-  it("state does not grow with the length of the stream or the number of restarts", () => {
-    const small = sizeAfter(50, 25);
-    const long = sizeAfter(60_000, 3);
-    // Same series: the same state, up to the digits of the counters.
+  it("state does not grow with the length of the stream", () => {
+    const small = sizeAfter(50);
+    const long = sizeAfter(60_000);
     expect(long).toBeLessThan(small * 1.2);
   });
 
   it("a very long stream still adds up exactly", () => {
     const window = new HistogramWindow({ fromStart: true });
-    for (let index = 1; index <= 100_000; index += 1)
-      window.feed(line("a", 1000, index, { [key]: fast(index * 2) }));
+    for (let seq = 1; seq <= 100_000; seq += 1)
+      window.feed(line("a", seq, { [key]: fast(seq * 2) }));
     expect(total(window)).toBe(200_000);
+    expect(window.result().complete).toBe(true);
   });
 
   it("refuses a snapshot with more series than the limit", () => {
@@ -339,7 +389,7 @@ describe("bounded memory and group limits", () => {
     const series: Series = {};
     for (let index = 0; index < 4; index += 1)
       series[`client.send_ack_rtt{outcome=o${index}}`] = fast(1);
-    expect(() => window.feed(line("a", 1000, 1, series))).toThrow(
+    expect(() => window.feed(line("a", 1, series))).toThrow(
       expect.objectContaining({ code: "series_limit" }),
     );
   });
@@ -348,25 +398,13 @@ describe("bounded memory and group limits", () => {
     for (const bySeries of [true, false]) {
       const window = new HistogramWindow({ maxSeries: 3, bySeries });
       expect(() => {
-        for (let index = 1; index <= 10; index += 1)
+        for (let seq = 1; seq <= 10; seq += 1)
           window.feed(
-            line("a", 1000, index, {
-              [`client.send_ack_rtt{outcome=o${index}}`]: fast(index),
+            line("a", seq, {
+              [`client.send_ack_rtt{outcome=o${seq}}`]: fast(seq),
             }),
           );
       }).toThrow(expect.objectContaining({ code: "series_limit" }));
     }
-  });
-
-  it("with many restarts, new series per run still count against the limit", () => {
-    const window = new HistogramWindow({ maxSeries: 3, bySeries: true });
-    expect(() => {
-      for (let index = 1; index <= 10; index += 1)
-        window.feed(
-          line(`r${index}`, index, 1, {
-            [`client.send_ack_rtt{outcome=o${index}}`]: fast(1),
-          }),
-        );
-    }).toThrow(expect.objectContaining({ code: "series_limit" }));
   });
 });

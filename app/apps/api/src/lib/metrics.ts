@@ -81,9 +81,11 @@ export class Metrics {
   readonly #rejected = new Map<RejectReason, number>();
   // Epoch of the values held here: `run` is random per process start (it names nothing about
   // a browser, user or host), `runStartedAt` is the start time in ms since the Unix epoch and
-  // `seq` counts snapshots from 1. A reader treats (run, seq) as the position in the stream:
-  // histograms are cumulative within a run only, and a new `run` means everything restarted
-  // from zero, even when its counts happen to be equal to or larger than the previous ones.
+  // `seq` counts snapshots from 1 (a reader can see missing, repeated and reversed lines).
+  // Histograms are cumulative within one run. `run` is plain text in a log: it labels a
+  // process lifetime for a reader that gets its input from a trusted, per-lifetime source; it
+  // does not authenticate that source and cannot tell instances apart on its own
+  // (docs/web-vitals.md).
   #run = "";
   #runStartedAt = 0;
   #seq = 0;

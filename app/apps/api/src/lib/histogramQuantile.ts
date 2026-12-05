@@ -40,25 +40,68 @@ export function sameBounds(a: Cumulative, b: Cumulative): boolean {
   );
 }
 
-// Samples recorded between two snapshots of the SAME run (`later` minus `earlier`). Counters of
-// one run only grow, so anything else is not a measurement: a smaller count or bucket, or a
-// different set of bucket bounds, gives `undefined` and never a guess. A restart is not
-// detected here (it cannot be told from the numbers alone, an equal or larger count after a
-// restart looks like growth); the run id in the log line is what separates runs, see
-// histogramWindow.ts.
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+// A well-formed cumulative histogram: safe non-negative integer counts, a "+Inf" bucket equal
+// to `count`, finite non-negative bounds, and counts that never decrease as the bound grows.
+// A snapshot AND every difference of two snapshots must satisfy it: per-bucket counters that
+// each only grow can still give a difference that is no distribution (see `subtractHistogram`).
+export function isCumulative(histogram: Cumulative): boolean {
+  if (
+    !isCount(histogram.count) ||
+    histogram.buckets["+Inf"] !== histogram.count
+  )
+    return false;
+  const bounded: [number, number][] = [];
+  for (const [bound, cumulative] of Object.entries(histogram.buckets)) {
+    if (!isCount(cumulative)) return false;
+    if (bound === "+Inf") continue;
+    const number = Number(bound);
+    if (!Number.isFinite(number) || number < 0) return false;
+    bounded.push([number, cumulative]);
+  }
+  bounded.sort((a, b) => a[0] - b[0]);
+  let last = 0;
+  for (const [, cumulative] of bounded) {
+    if (cumulative < last) return false;
+    last = cumulative;
+  }
+  return last <= histogram.count;
+}
+
+export type DeltaFailure =
+  "schema_changed" | "counter_decrease" | "invalid_delta";
+
+// Samples recorded between two snapshots of the same stream (`later` minus `earlier`), or why
+// the pair is not a measurement. Checked in this order:
+// - both are well-formed cumulative histograms, with the same set of bucket bounds, else
+//   `schema_changed` (the pair cannot be compared);
+// - the count and every bucket only grow, else `counter_decrease`;
+// - the difference is itself a well-formed cumulative histogram (its buckets do not decrease
+//   as the bound grows and its "+Inf" equals its count), else `invalid_delta`. Example:
+//   le=100 going 0 -> 10 while "+Inf" stays 100 -> 100 grows every counter and still claims
+//   10 new samples <= 100 out of 0 new samples.
+// Whether two snapshots belong to the same process is NOT decided here (nor can it be from the
+// numbers); that is the caller's input contract, see histogramWindow.ts.
 export function subtractHistogram(
   later: Cumulative,
   earlier: Cumulative,
-): Cumulative | undefined {
-  if (!sameBounds(later, earlier) || later.count < earlier.count)
-    return undefined;
+): { delta: Cumulative } | { failure: DeltaFailure } {
+  if (
+    !isCumulative(later) ||
+    !isCumulative(earlier) ||
+    !sameBounds(later, earlier)
+  )
+    return { failure: "schema_changed" };
   const buckets: Record<string, number> = {};
   for (const [bound, cumulative] of Object.entries(later.buckets)) {
     const delta = cumulative - earlier.buckets[bound]!;
-    if (delta < 0) return undefined;
+    if (delta < 0) return { failure: "counter_decrease" };
     buckets[bound] = delta;
   }
-  return { count: later.count - earlier.count, buckets };
+  const delta = { count: later.count - earlier.count, buckets };
+  return isCumulative(delta) ? { delta } : { failure: "invalid_delta" };
 }
 
 // Adds `delta` into `total` in place. Both must have the same bucket bounds.

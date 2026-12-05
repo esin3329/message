@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addHistogram,
   emptyLike,
+  isCumulative,
   p75,
   rate,
   subtractHistogram,
@@ -148,16 +149,22 @@ describe("p75 from cumulative buckets", () => {
   });
 });
 
-describe("differences of cumulative snapshots of one run", () => {
+// A cumulative histogram written by hand: bucket counts by bound, "+Inf" = count.
+const hand = (count: number, buckets: Record<string, number>): Cumulative => ({
+  count,
+  buckets: { ...buckets, "+Inf": count },
+});
+
+describe("differences of cumulative snapshots of one stream", () => {
   it("subtracts bucket-wise and adds deltas in place", () => {
     const buckets = [100, 200];
     const early = record(buckets, [50, 150]);
     const late = record(buckets, [50, 150, 150, 250]);
-    const delta = subtractHistogram(late, early)!;
-    expect(delta).toEqual({
-      count: 2,
-      buckets: { "100": 0, "200": 1, "+Inf": 2 },
+    const result = subtractHistogram(late, early);
+    expect(result).toEqual({
+      delta: { count: 2, buckets: { "100": 0, "200": 1, "+Inf": 2 } },
     });
+    const { delta } = result as { delta: Cumulative };
     const total = emptyLike(early);
     addHistogram(total, delta);
     addHistogram(total, delta);
@@ -167,26 +174,72 @@ describe("differences of cumulative snapshots of one run", () => {
     });
   });
 
-  it("is not a measurement when a count or a bucket went down", () => {
+  it("counter_decrease: a count or a bucket went down", () => {
     const buckets = [100, 200];
     const before = record(buckets, [50, 150, 150]);
     // Same count, but samples moved between buckets: that is not growth either.
     const moved = record(buckets, [150, 150, 150]);
-    expect(subtractHistogram(record(buckets, [50]), before)).toBeUndefined();
-    expect(subtractHistogram(moved, before)).toBeUndefined();
+    expect(subtractHistogram(record(buckets, [50]), before)).toEqual({
+      failure: "counter_decrease",
+    });
+    expect(subtractHistogram(moved, before)).toEqual({
+      failure: "counter_decrease",
+    });
   });
 
-  it("is not a measurement when the bucket bounds differ", () => {
+  it("invalid_delta: every counter grows but the difference is no distribution", () => {
+    // le=100 goes 0 -> 10 while the count stays 100: 10 new samples <= 100 out of 0 new ones.
+    const earlier = hand(100, { "100": 0 });
+    const later = hand(100, { "100": 10 });
+    expect(isCumulative(earlier) && isCumulative(later)).toBe(true);
+    expect(subtractHistogram(later, earlier)).toEqual({
+      failure: "invalid_delta",
+    });
+  });
+
+  it("invalid_delta: a larger bound gains less than a smaller one", () => {
+    const earlier = hand(10, { "100": 5, "200": 10 });
+    // le=100 +4, le=200 +1, count +5: each only grows, but 4 > 1 cannot be.
+    const later = hand(15, { "100": 9, "200": 11 });
+    expect(subtractHistogram(later, earlier)).toEqual({
+      failure: "invalid_delta",
+    });
+  });
+
+  it("schema_changed: bounds differ, or an operand is not a cumulative histogram", () => {
     expect(
       subtractHistogram(record([100, 300], [50]), record([100, 200], [50])),
-    ).toBeUndefined();
+    ).toEqual({ failure: "schema_changed" });
+    const broken: Cumulative = { count: 5, buckets: { "100": 3, "+Inf": 4 } };
+    expect(subtractHistogram(broken, hand(1, { "100": 1 }))).toEqual({
+      failure: "schema_changed",
+    });
   });
 
   it("an identical snapshot is an empty delta", () => {
     const same = record([100], [50, 60]);
     expect(subtractHistogram(same, same)).toEqual({
-      count: 0,
-      buckets: { "100": 0, "+Inf": 0 },
+      delta: { count: 0, buckets: { "100": 0, "+Inf": 0 } },
     });
+  });
+});
+
+describe("isCumulative", () => {
+  it.each([
+    ["valid", hand(3, { "100": 1, "200": 3 }), true],
+    ["negative bucket", hand(3, { "100": -1, "200": 3 }), false],
+    ["decreasing with the bound", hand(3, { "100": 3, "200": 1 }), false],
+    ["bucket above the count", hand(3, { "100": 4 }), false],
+    [
+      "+Inf not equal to count",
+      { count: 3, buckets: { "100": 1, "+Inf": 2 } },
+      false,
+    ],
+    ["no +Inf", { count: 3, buckets: { "100": 1 } }, false],
+    ["non-integer", hand(1.5, { "100": 1.5 }), false],
+    ["negative bound", hand(1, { "-5": 1 }), false],
+    ["non-numeric bound", hand(1, { abc: 1 }), false],
+  ])("%s", (_name, histogram, expected) => {
+    expect(isCumulative(histogram)).toBe(expected);
   });
 });
