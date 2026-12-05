@@ -181,4 +181,74 @@ describe("session cache for REST authentication (E2)", () => {
     setClock(30 * second);
     expect((await me(account.accessToken)).status).toBe(401);
   });
+
+  // A lookup of this session that takes `latencyMs` of (synthetic) time: the real read runs, then
+  // the clock moves, as it would while the database is slow.
+  const slowLookups = (sessionId: string, latencyMs: number) => {
+    const query = prisma.session.findUnique.bind(prisma.session);
+    return vi.spyOn(prisma.session, "findUnique").mockImplementation((async (
+      args: unknown,
+    ) => {
+      const input = args as Parameters<typeof query>[0];
+      const result = await query(input);
+      if (input.where.id === sessionId)
+        vi.setSystemTime(Date.now() + latencyMs);
+      return result;
+    }) as typeof prisma.session.findUnique);
+  };
+
+  it("fails closed with a retryable 503 when the lookup used up the 30 s budget, and does not cache it", async () => {
+    const account = await newAccount();
+    const slow = slowLookups(account.sessionId, 30 * second);
+    const refused = await me(account.accessToken);
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("Retry-After")).toBe("5");
+    expect(await refused.json()).toMatchObject({
+      error: { code: "SERVICE_UNAVAILABLE" },
+    });
+    slow.mockRestore();
+
+    // Nothing was stored: the next request reads again and is let through.
+    const reads = vi.spyOn(prisma.session, "findUnique");
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(1);
+  });
+
+  it("gives a slow but timely lookup only the rest of the 30 s, not a fresh TTL", async () => {
+    const account = await newAccount();
+    const startedAt = Date.now();
+    const slow = slowLookups(account.sessionId, 29 * second);
+    expect((await me(account.accessToken)).status).toBe(200);
+    slow.mockRestore();
+
+    const reads = vi.spyOn(prisma.session, "findUnique");
+    vi.setSystemTime(startedAt + 30 * second - 1);
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(0);
+    // 30 s after the read began (1 s after it ended): read again.
+    vi.setSystemTime(startedAt + 30 * second);
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(1);
+  });
+
+  it("never lets a request through on a failed lookup once the cached answer has aged out", async () => {
+    const account = await newAccount();
+    expect((await me(account.accessToken)).status).toBe(200);
+    const outage = vi
+      .spyOn(prisma.session, "findUnique")
+      .mockRejectedValue(new Error("database down"));
+    // Inside the TTL the cached answer still serves (no lookup is needed) ...
+    setClock(29 * second);
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(outage).not.toHaveBeenCalled();
+    // ... after it, a lookup is required, and its failure refuses the request.
+    setClock(30 * second);
+    const failed = await me(account.accessToken);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toMatchObject({
+      error: { code: "INTERNAL_ERROR" },
+    });
+    expect(outage).toHaveBeenCalledTimes(1);
+  });
 });

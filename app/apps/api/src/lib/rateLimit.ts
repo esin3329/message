@@ -1,5 +1,6 @@
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context, Env, MiddlewareHandler } from "hono";
+import { MemoryStore, type Store } from "hono-rate-limiter";
 import { errorBody } from "./errors.js";
 
 // D1: in-memory abuse limits. State lives in this process only (one API instance), so a restart
@@ -298,8 +299,11 @@ export interface RateLimitStore {
   readonly roomCreate: HitLimiter;
   readonly register: HitLimiter;
   readonly refresh: HitLimiter;
-  // D1: five login attempts per minute per username and address.
-  readonly loginAttempt: HitLimiter;
+  // D1: five login attempts per minute per username and address. Counted by
+  // `hono-rate-limiter` (routes/auth.ts: fixed window, `RateLimit-*` and `Retry-After`
+  // headers); only its counter store sits behind this interface, so the answers clients see do
+  // not change. The library's `Store` already allows an asynchronous (Redis) implementation.
+  readonly loginAttempt: Store;
   // D4: CSP violation reports per address. A broken policy can make every page view report
   // several violations; this bounds what one address can write to the log.
   readonly cspReport: HitLimiter;
@@ -331,11 +335,7 @@ export function createInMemoryRateLimitStore(
       limit: 10,
       windowMs: minute,
     }),
-    loginAttempt: new SlidingWindowLimiter({
-      ...options,
-      limit: 5,
-      windowMs: minute,
-    }),
+    loginAttempt: new MemoryStore(),
     cspReport: new SlidingWindowLimiter({
       ...options,
       limit: 60,

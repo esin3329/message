@@ -2,6 +2,8 @@ import { Hono, type Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import { zValidator } from "@hono/zod-validator";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { getConnInfo } from "@hono/node-server/conninfo";
+import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
 import { logger } from "../lib/logger.js";
 import { metrics } from "../lib/metrics.js";
@@ -69,10 +71,14 @@ function putRefreshCookie(
   setCookie(c, refreshCookie, token, cookieOptions);
 }
 
-// D1: five login attempts per minute per username and address.
-const loginLimit = limitRequests<AuthEnv>(
-  rateLimits.loginAttempt,
-  async (c) => {
+// D1: five login attempts per minute per username and address (fixed window, `RateLimit-*` and
+// `Retry-After` headers from hono-rate-limiter). The counter store comes from `RateLimitStore`
+// (H1); window, limit, key and answer are the same as before the store moved behind it.
+const loginLimit = rateLimiter({
+  windowMs: 60_000,
+  limit: 5,
+  store: rateLimits.loginAttempt,
+  keyGenerator: async (c) => {
     let username = "invalid";
     try {
       const body: unknown = await c.req.raw.clone().json();
@@ -86,9 +92,17 @@ const loginLimit = limitRequests<AuthEnv>(
     } catch {
       username = "invalid";
     }
-    return `${username}:${clientAddress(c) ?? "local"}`;
+    let address = "local";
+    try {
+      address = getConnInfo(c).remote.address ?? address;
+    } catch {
+      address = "local";
+    }
+    return `${username}:${address}`;
   },
-);
+  handler: (c) =>
+    c.json(errorBody("RATE_LIMITED", "요청 횟수를 초과했습니다"), 429),
+});
 
 // D3: the endpoints that act on the refresh cookie accept only requests that provably come from
 // an allowed origin. It runs before any limiter, so a rejected request never spends a family's

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRevocationStore } from "./revocationStore.js";
 import {
   SessionCache,
+  SessionCheckUnavailableError,
   createSessionAuthorizer,
   maxSessionCacheTtlMs,
   type SessionRow,
@@ -28,7 +29,11 @@ describe("SessionCache (E2)", () => {
 
   it("drops an entry once its TTL has passed", () => {
     const cache = new SessionCache({ ttlMs: 10 * second, now });
-    cache.set("s", { userId: "u", familyId: "f", expiresAt: clock + hour });
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clock + hour },
+      clock,
+    );
     clock += 10 * second - 1;
     expect(cache.get("s")).toBeDefined();
     // The hit above does not extend the TTL: it is measured from the database read.
@@ -39,11 +44,11 @@ describe("SessionCache (E2)", () => {
 
   it("never serves a session past its own expiry, even inside the TTL", () => {
     const cache = new SessionCache({ ttlMs: 30 * second, now });
-    cache.set("s", {
-      userId: "u",
-      familyId: "f",
-      expiresAt: clock + 5 * second,
-    });
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clock + 5 * second },
+      clock,
+    );
     clock += 5 * second - 1;
     expect(cache.get("s")).toBeDefined();
     clock += 1;
@@ -52,29 +57,76 @@ describe("SessionCache (E2)", () => {
 
   it("does not store a session that has already expired", () => {
     const cache = new SessionCache({ now });
-    cache.set("s", { userId: "u", familyId: "f", expiresAt: clock });
+    cache.set("s", { userId: "u", familyId: "f", expiresAt: clock }, clock);
     expect(cache.size).toBe(0);
   });
 
   it("evicts the least recently used entry beyond its bound", () => {
     const cache = new SessionCache({ maxEntries: 2, now });
     const live = { userId: "u", familyId: "f", expiresAt: clock + hour };
-    cache.set("a", live);
-    cache.set("b", live);
+    cache.set("a", live, clock);
+    cache.set("b", live, clock);
     expect(cache.get("a")).toBeDefined();
-    cache.set("c", live);
+    cache.set("c", live, clock);
     expect(cache.size).toBe(2);
     expect(cache.get("b")).toBeUndefined();
     expect(cache.get("a")).toBeDefined();
     expect(cache.get("c")).toBeDefined();
   });
 
+  it("counts an entry's age from the start of its read, never from when the read finished", () => {
+    const cache = new SessionCache({ ttlMs: 30 * second, now });
+    const readStartedAt = clock;
+    clock += 29 * second; // a slow read finishes
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clock + hour },
+      readStartedAt,
+    );
+    clock += second - 1;
+    expect(cache.get("s")).toBeDefined();
+    clock += 1; // 30 s after the read began, not 30 s after it finished
+    expect(cache.get("s")).toBeUndefined();
+  });
+
+  it("stores nothing for a read that took the whole TTL", () => {
+    const cache = new SessionCache({ ttlMs: 30 * second, now });
+    const readStartedAt = clock;
+    clock += 30 * second;
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clock + hour },
+      readStartedAt,
+    );
+    expect(cache.size).toBe(0);
+  });
+
+  it("does not let a clock that stepped back stretch an entry's life", () => {
+    const cache = new SessionCache({ ttlMs: 30 * second, now });
+    // A read that is stamped in the future (the clock stepped back since) is aged from now.
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clock + hour },
+      clock + hour,
+    );
+    clock += 30 * second;
+    expect(cache.get("s")).toBeUndefined();
+    // An entry stored before the clock stepped back is dropped, not kept for the extra hour.
+    cache.set(
+      "t",
+      { userId: "u", familyId: "f", expiresAt: clock + hour },
+      clock,
+    );
+    clock -= 10 * second;
+    expect(cache.get("t")).toBeUndefined();
+  });
+
   it("invalidates every entry of one family and leaves other families", () => {
     const cache = new SessionCache({ now });
     const base = { userId: "u", expiresAt: clock + hour };
-    cache.set("a", { ...base, familyId: "f1" });
-    cache.set("b", { ...base, familyId: "f1" });
-    cache.set("c", { ...base, familyId: "f2" });
+    cache.set("a", { ...base, familyId: "f1" }, clock);
+    cache.set("b", { ...base, familyId: "f1" }, clock);
+    cache.set("c", { ...base, familyId: "f2" }, clock);
     const before = cache.generation;
     cache.invalidateFamily("f1");
     expect(cache.generation).toBe(before + 1);
@@ -243,6 +295,134 @@ describe("session authorizer (E2)", () => {
     clock += 1;
     expect(await authorize(claims)).toBe(false);
     expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  // A database read that takes `latencyMs` of (synthetic) time.
+  const slowRead =
+    (latencyMs: number, row: () => SessionRow | null) => async () => {
+      clock += latencyMs;
+      return row();
+    };
+
+  it("allows a read that finished just inside the budget, but only for what is left of it", async () => {
+    const { authorize, loader } = setup(
+      slowRead(maxSessionCacheTtlMs - 1, () => liveRow()),
+    );
+    expect(await authorize(claims)).toBe(true);
+    // 29.999 s after the read began, 1 ms of the budget is left; not a fresh 30 s.
+    expect(await authorize(claims)).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(1);
+    clock += 1;
+    expect(await authorize(claims)).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails closed when the read used up the whole budget, and stores nothing", async () => {
+    const { authorize, cache, loader } = setup(
+      slowRead(maxSessionCacheTtlMs, () => liveRow()),
+    );
+    await expect(authorize(claims)).rejects.toBeInstanceOf(
+      SessionCheckUnavailableError,
+    );
+    expect(cache.size).toBe(0);
+    // No retry inside the request: one read, then the error.
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports how old the refused answer was", async () => {
+    const { authorize } = setup(slowRead(45 * second, () => liveRow()));
+    await expect(authorize(claims)).rejects.toMatchObject({
+      ageMs: 45 * second,
+    });
+  });
+
+  it("keeps refusing a slow read's negative answer as an ordinary denial", async () => {
+    for (const row of [
+      null,
+      liveRow({ userId: "someone-else" }),
+      liveRow({ revokedAt: new Date(clock) }),
+    ]) {
+      const { authorize, cache } = setup(
+        slowRead(maxSessionCacheTtlMs * 2, () => row),
+      );
+      expect(await authorize(claims)).toBe(false);
+      expect(cache.size).toBe(0);
+      clock = 1_000_000;
+    }
+  });
+
+  it("denies a slow read whose session expired or was revoked while it ran", async () => {
+    const { authorize, revoke } = setup(async () => {
+      clock += 40 * second;
+      revoke("f1");
+      return liveRow({ expiresAt: new Date(clock + hour) });
+    });
+    expect(await authorize(claims)).toBe(false);
+    clock = 1_000_000;
+    const expiresAt = new Date(clock + 10 * second);
+    const expiring = setup(slowRead(40 * second, () => liveRow({ expiresAt })));
+    // The row expires 10 s after the read began; the read ends 40 s in: expired, not stale.
+    expect(await expiring.authorize(claims)).toBe(false);
+  });
+
+  it("recovers on the next request after a refused slow read", async () => {
+    let latency = maxSessionCacheTtlMs;
+    const { authorize, cache, loader } = setup(async () => {
+      clock += latency;
+      return liveRow();
+    });
+    await expect(authorize(claims)).rejects.toBeInstanceOf(
+      SessionCheckUnavailableError,
+    );
+    latency = 5;
+    expect(await authorize(claims)).toBe(true);
+    expect(cache.size).toBe(1);
+    expect(await authorize(claims)).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a failed read through to the caller instead of answering from the cache", async () => {
+    let fail = false;
+    const { authorize } = setup(async () => {
+      if (fail) throw new Error("database down");
+      return liveRow();
+    });
+    expect(await authorize(claims)).toBe(true);
+    clock += maxSessionCacheTtlMs; // the entry has aged out
+    fail = true;
+    await expect(authorize(claims)).rejects.toThrow("database down");
+  });
+
+  it("never allows a request on a read that took the whole budget, under random latencies", async () => {
+    let seed = 0x51f15e;
+    const random = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    for (let round = 0; round < 500; round += 1) {
+      clock = 1_000_000;
+      const latency = Math.floor(random() * 2 * maxSessionCacheTtlMs);
+      const { authorize, cache } = setup(slowRead(latency, () => liveRow()));
+      const startedAt = clock;
+      let allowed: boolean | "refused";
+      try {
+        allowed = await authorize(claims);
+      } catch (error) {
+        expect(error).toBeInstanceOf(SessionCheckUnavailableError);
+        allowed = "refused";
+      }
+      // Allowed exactly when the read left some of the budget, refused otherwise.
+      expect(allowed).toBe(latency < maxSessionCacheTtlMs ? true : "refused");
+      if (allowed === true) {
+        // The entry dies when the budget measured from the read's start runs out.
+        clock = startedAt + maxSessionCacheTtlMs - 1;
+        expect(cache.get(claims.sessionId)).toBeDefined();
+        clock = startedAt + maxSessionCacheTtlMs;
+        expect(cache.get(claims.sessionId)).toBeUndefined();
+      } else {
+        expect(cache.size).toBe(0);
+      }
+    }
   });
 
   it("never answers true after a revocation was decided, whatever order requests, reads and the revocation interleave", async () => {

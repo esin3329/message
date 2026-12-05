@@ -18,17 +18,21 @@ describe("in-memory RateLimitStore (H1)", () => {
     expect(store.register.hit("ip:1").allowed).toBe(true);
   });
 
-  it("allows five login attempts per minute per key and reports when to retry", () => {
-    let now = 0;
-    const { loginAttempt } = createInMemoryRateLimitStore({ now: () => now });
-    for (let attempt = 0; attempt < 5; attempt += 1)
-      expect(loginAttempt.hit("alice:1.2.3.4").allowed).toBe(true);
-    expect(loginAttempt.hit("alice:1.2.3.4")).toEqual({
-      allowed: false,
-      retryAfterMs: 60_000,
-    });
-    now += 60_000;
-    expect(loginAttempt.hit("alice:1.2.3.4").allowed).toBe(true);
+  it("gives every store its own login attempt counters", async () => {
+    const first = createInMemoryRateLimitStore();
+    const second = createInMemoryRateLimitStore();
+    expect((await first.loginAttempt.increment("alice:local")).totalHits).toBe(
+      1,
+    );
+    expect((await first.loginAttempt.increment("alice:local")).totalHits).toBe(
+      2,
+    );
+    expect((await second.loginAttempt.increment("alice:local")).totalHits).toBe(
+      1,
+    );
+    expect(
+      (await rateLimits.loginAttempt.increment("isolated:local")).totalHits,
+    ).toBe(1);
   });
 
   it("delays a login account from its 20th failure on, doubling, until it succeeds", () => {

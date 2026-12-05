@@ -39,6 +39,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 - refresh 토큰 7일, `HttpOnly`, `SameSite=Strict`, `path=/api/auth`, `Secure`는 `COOKIE_SECURE`(기본 `true`). 한 번 쓰면 회전한다.
 - **유예 구간(120초).** 회전된 토큰 R1을 120초 안에 다시 보내면(여러 탭의 동시 refresh, 응답 유실 뒤 재시도) 계열을 폐기하지 않고 **같은 후속 refresh 쿠키 R2**와 후속 세션의 새 액세스 토큰을 돌려준다. R2는 `HMAC-SHA256(REFRESH_DERIVE_KEY, R1 ‖ familyId)`로 결정적으로 파생하며 DB에는 해시만 저장한다. 체인의 어느 위치(R2 제시 → R3)에도 같은 규칙이 적용된다.
 - 계열 전체를 폐기하는 경우: 유예 밖(121초 이후) 재사용, 두 단계 이전 토큰, 토큰당 유예 재사용 6회째, 유예가 연속 3회 회전에 걸쳐 쓰임. 폐기·로그아웃된 계열의 토큰은 유예 판정보다 먼저 거부된다. 폐기되면 그 계열의 소켓을 끊고 쿠키를 지운다.
+- **REST 세션 확인(E2).** 인증 REST는 세션 행을 최대 30초 캐시한다(조회를 시작한 시각부터 센다). 이 프로세스가 결정한 폐기(로그아웃, refresh 재사용)와 세션 만료는 다음 요청부터 즉시 `401`이다. 예외: 프로세스 밖(다른 인스턴스, 수동 SQL)에서 쓴 폐기는 최대 30초 뒤에 반영된다. 조회가 30초 이상 걸리면 `503 SERVICE_UNAVAILABLE`, 조회 DB 오류는 `500`이며, 어느 쪽도 요청을 허용하지 않는다. 소켓은 이 캐시를 쓰지 않는다.
 - 유예 경로는 `refresh.grace` JSON 로그(고정 이벤트와 서버가 만든 요청 id만)와 `auth.refresh_grace` 횟수 지표를 남긴다. IP, User-Agent, 세션 계열 id는 기록하지 않는다.
 
 ## 오류 코드
@@ -47,7 +48,7 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | ------------------------ | ---------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------- |
 | `INVALID_INPUT`          | 400, 소켓 ack          | 입력 형식 오류                                                                       | 입력 수정                                                 |
 | `INVALID_CURSOR`         | 400                    | 메시지·방 목록 커서가 올바르지 않음                                                  | 처음부터 다시 조회                                        |
-| `UNAUTHENTICATED`        | 401                    | 액세스 토큰 없음·만료·세션 폐기                                                      | refresh 후 원 요청 1회 재시도                             |
+| `UNAUTHENTICATED`        | 401                    | 액세스 토큰 없음·만료·세션 폐기(프로세스 밖 폐기는 최대 30초 뒤)                     | refresh 후 원 요청 1회 재시도                             |
 | `INVALID_CREDENTIALS`    | 401                    | 로그인 실패                                                                          | 입력 수정                                                 |
 | `INVALID_SESSION`        | 401(refresh), 소켓 ack | refresh 쿠키 없음·모르는 토큰·만료. 소켓에서는 세션 만료·폐기, 재인증 토큰 불일치 등 | **인증 거부**: 세션 종료, `/login?reason=expired`         |
 | `SESSION_REUSED`         | 401(refresh)           | 유예 밖 재사용, 두 단계 이전 토큰, 유예 상한 초과, 폐기된 계열                       | **인증 거부**: 세션 종료, `/login?reason=expired`         |
@@ -61,7 +62,8 @@ Base URL: `http://localhost:3000` (또는 웹 개발 서버 `http://localhost:51
 | `USERNAME_TAKEN`         | 409                    | 사용 중인 사용자명                                                                   | 입력 수정                                                 |
 | `RATE_LIMITED`           | 429, 소켓 ack          | 제한 초과. HTTP는 `Retry-After`(초), 소켓은 `retryAfterMs`                           | 남은 시간 안내 후 대기, 소켓 전송은 큐에서 자동 재시도    |
 | `SESSION_SETUP_PENDING`  | 소켓 ack               | 연결 직후 방 가입이 끝나기 전. 연결은 유지된다.                                      | `session:ready` 이후 전송·동기화·재인증 다시 시도         |
-| `INTERNAL_ERROR`         | 500, 소켓 ack          | 서버 오류                                                                            | 사용자에게 다시 시도 안내                                 |
+| `SERVICE_UNAVAILABLE`    | 503                    | 인증 REST의 세션 조회가 30초 안에 안 끝남(`Retry-After: 5`), 서버 종료 중            | 잠시 후 같은 요청 재시도(세션 종료 아님)                  |
+| `INTERNAL_ERROR`         | 500, 소켓 ack          | 서버 오류(세션 조회 DB 오류 포함)                                                    | 사용자에게 다시 시도 안내                                 |
 
 클라이언트는 `error.code`로 분기하고 `error.message`는 서버 로그와 디버깅용으로만 쓴다. 화면에 보이는 문구는 클라이언트가 코드마다 한국어로 따로 정한다(`errorMessages.ts`). 네트워크 오류(`fetch`의 `TypeError`)와 타임아웃은 코드가 없으므로 클라이언트가 `NETWORK_ERROR`·`TIMEOUT`으로 구분해 안내한다. 방 참여 실패는 현재 화면에서 `role="alert"`로 알리고, 이력 조회 오류는 "다시 시도"를 제공한다.
 
