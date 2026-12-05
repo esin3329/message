@@ -2,6 +2,7 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
   it,
@@ -12,15 +13,26 @@ import { prisma } from "./lib/db.js";
 import { verifyAccessToken } from "./lib/session.js";
 
 // E2: REST authentication may answer from a short-lived session cache, but a revocation decided
-// by this process, and session expiry, must take effect exactly as before. Only the clock's Date
-// is faked, so the SQLite driver keeps its real timers.
+// by this process, and session expiry, must take effect exactly as before. The two clocks the cache
+// reads are faked and nothing else: Date (the session's absolute expiry) and performance.now()
+// (the 30 s TTL and the lookup budget), so the SQLite driver keeps its real timers. `advance` is
+// real time passing on both; `stepWall` moves only Date, as an NTP step or a resumed VM would.
 const runId = `cache-${Date.now()}`;
 const password = "Integration-test-2026!";
 const second = 1000;
 let counter = 0;
-const startedAt = Date.now();
+let elapsed = 0;
+let testBase = 0;
+const advance = (ms: number): void => {
+  vi.advanceTimersByTime(ms);
+  elapsed += ms;
+};
+// Moves forward to `offsetMs` after the start of the current test.
 const setClock = (offsetMs: number): void => {
-  vi.setSystemTime(startedAt + offsetMs);
+  advance(testBase + offsetMs - elapsed);
+};
+const stepWall = (ms: number): void => {
+  vi.setSystemTime(Date.now() + ms);
 };
 
 const json = { "Content-Type": "application/json" };
@@ -81,12 +93,13 @@ const accessReads = (spy: { mock: { calls: unknown[][] } }): number =>
 
 describe("session cache for REST authentication (E2)", () => {
   beforeAll(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    setClock(0);
+    vi.useFakeTimers({ toFake: ["Date", "performance"] });
+  });
+  beforeEach(() => {
+    testBase = elapsed;
   });
   afterEach(() => {
     vi.restoreAllMocks();
-    setClock(0);
   });
   afterAll(async () => {
     vi.useRealTimers();
@@ -184,15 +197,22 @@ describe("session cache for REST authentication (E2)", () => {
 
   // A lookup of this session that takes `latencyMs` of (synthetic) time: the real read runs, then
   // the clock moves, as it would while the database is slow.
-  const slowLookups = (sessionId: string, latencyMs: number) => {
+  // `wallStepMs` is a wall-clock step (NTP, VM resume) that happens during the same lookup.
+  const slowLookups = (
+    sessionId: string,
+    latencyMs: number,
+    wallStepMs = 0,
+  ) => {
     const query = prisma.session.findUnique.bind(prisma.session);
     return vi.spyOn(prisma.session, "findUnique").mockImplementation((async (
       args: unknown,
     ) => {
       const input = args as Parameters<typeof query>[0];
       const result = await query(input);
-      if (input.where.id === sessionId)
-        vi.setSystemTime(Date.now() + latencyMs);
+      if (input.where.id === sessionId) {
+        advance(latencyMs);
+        if (wallStepMs !== 0) stepWall(wallStepMs);
+      }
       return result;
     }) as typeof prisma.session.findUnique);
   };
@@ -217,18 +237,63 @@ describe("session cache for REST authentication (E2)", () => {
 
   it("gives a slow but timely lookup only the rest of the 30 s, not a fresh TTL", async () => {
     const account = await newAccount();
-    const startedAt = Date.now();
+    const startedAt = elapsed;
     const slow = slowLookups(account.sessionId, 29 * second);
     expect((await me(account.accessToken)).status).toBe(200);
     slow.mockRestore();
 
     const reads = vi.spyOn(prisma.session, "findUnique");
-    vi.setSystemTime(startedAt + 30 * second - 1);
+    advance(startedAt + 30 * second - 1 - elapsed);
     expect((await me(account.accessToken)).status).toBe(200);
     expect(accessReads(reads)).toBe(0);
     // 30 s after the read began (1 s after it ended): read again.
-    vi.setSystemTime(startedAt + 30 * second);
+    advance(1);
     expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(1);
+  });
+
+  it("serves a cached answer for at most 30 real seconds when the wall clock is stepped back", async () => {
+    const account = await newAccount();
+    expect((await me(account.accessToken)).status).toBe(200);
+    stepWall(-60 * 60 * second); // an hour back: a wall-clock TTL would now think it is fresh
+    advance(30 * second - 1);
+    const reads = vi.spyOn(prisma.session, "findUnique");
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(0);
+    advance(1);
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(1);
+  });
+
+  it("refuses a lookup that took 30 real seconds although the wall clock was stepped back during it", async () => {
+    const account = await newAccount();
+    const slow = slowLookups(account.sessionId, 30 * second, -60 * 60 * second);
+    const refused = await me(account.accessToken);
+    expect(refused.status).toBe(503);
+    slow.mockRestore();
+    // Nothing was stored.
+    const reads = vi.spyOn(prisma.session, "findUnique");
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(1);
+  });
+
+  it("does not serve a cached answer past the time that was left until expiry, although the wall clock is stepped back", async () => {
+    const account = await newAccount();
+    await prisma.session.update({
+      where: { id: account.sessionId },
+      data: { expiresAt: new Date(Date.now() + 10 * second) },
+    });
+    expect((await me(account.accessToken)).status).toBe(200);
+    advance(5 * second);
+    stepWall(-60 * 60 * second); // expiresAt now looks an hour away
+    advance(5 * second - 1);
+    const reads = vi.spyOn(prisma.session, "findUnique");
+    expect((await me(account.accessToken)).status).toBe(200);
+    expect(accessReads(reads)).toBe(0);
+    // 10 real seconds since the read began: the entry is gone, so the answer is not the cached
+    // one any more. What follows is the database and the (stepped) wall clock, as without a cache.
+    advance(1);
+    await me(account.accessToken);
     expect(accessReads(reads)).toBe(1);
   });
 

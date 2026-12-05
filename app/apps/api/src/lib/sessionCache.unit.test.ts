@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryRevocationStore } from "./revocationStore.js";
 import {
   SessionCache,
@@ -11,13 +11,31 @@ import {
 const second = 1000;
 const hour = 60 * 60 * second;
 
-describe("SessionCache (E2)", () => {
-  let clock = 1_000_000;
-  const now = (): number => clock;
-  afterEach(() => {
-    clock = 1_000_000;
-  });
+// Two independent synthetic clocks, deliberately started at unrelated values so that code mixing
+// them up cannot pass by accident. `tick` is real time passing on both. `stepWall` moves only the
+// wall clock: an NTP step, a manual change, a VM resume. The monotonic clock never moves except
+// through `tick`.
+const clocks = { mono: 5_000, wall: 1_700_000_000_000 };
+const monotonic = (): number => clocks.mono;
+const wallClock = (): number => clocks.wall;
+const tick = (ms: number): void => {
+  clocks.mono += ms;
+  clocks.wall += ms;
+};
+const stepWall = (ms: number): void => {
+  clocks.wall += ms;
+};
+const newCache = (
+  options: { ttlMs?: number; maxEntries?: number } = {},
+): SessionCache => new SessionCache({ ...options, monotonic, wallClock });
+const stampNow = () => ({ monoMs: clocks.mono, wallMs: clocks.wall });
 
+beforeEach(() => {
+  clocks.mono = 5_000;
+  clocks.wall = 1_700_000_000_000;
+});
+
+describe("SessionCache (E2)", () => {
   it("refuses a TTL above 30 seconds or below one millisecond", () => {
     expect(() => new SessionCache({ ttlMs: maxSessionCacheTtlMs + 1 })).toThrow(
       RangeError,
@@ -27,47 +45,65 @@ describe("SessionCache (E2)", () => {
     expect(new SessionCache().get("none")).toBeUndefined();
   });
 
-  it("drops an entry once its TTL has passed", () => {
-    const cache = new SessionCache({ ttlMs: 10 * second, now });
+  it("measures durations on the monotonic clock of the real clocks by default", () => {
+    // Real clocks: a freshly read entry is served, and `stamp` reads both clocks.
+    const cache = new SessionCache();
+    const stamp = cache.stamp();
+    expect(stamp.monoMs).toBeLessThanOrEqual(performance.now());
+    expect(Math.abs(stamp.wallMs - Date.now())).toBeLessThan(1000);
     cache.set(
       "s",
-      { userId: "u", familyId: "f", expiresAt: clock + hour },
-      clock,
+      { userId: "u", familyId: "f", expiresAt: Date.now() + hour },
+      stamp,
     );
-    clock += 10 * second - 1;
+    expect(cache.get("s")).toBeDefined();
+  });
+
+  it("drops an entry once its TTL has passed", () => {
+    const cache = newCache({ ttlMs: 10 * second });
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clocks.wall + hour },
+      stampNow(),
+    );
+    tick(10 * second - 1);
     expect(cache.get("s")).toBeDefined();
     // The hit above does not extend the TTL: it is measured from the database read.
-    clock += 1;
+    tick(1);
     expect(cache.get("s")).toBeUndefined();
     expect(cache.size).toBe(0);
   });
 
   it("never serves a session past its own expiry, even inside the TTL", () => {
-    const cache = new SessionCache({ ttlMs: 30 * second, now });
+    const cache = newCache({ ttlMs: 30 * second });
     cache.set(
       "s",
-      { userId: "u", familyId: "f", expiresAt: clock + 5 * second },
-      clock,
+      { userId: "u", familyId: "f", expiresAt: clocks.wall + 5 * second },
+      stampNow(),
     );
-    clock += 5 * second - 1;
+    tick(5 * second - 1);
     expect(cache.get("s")).toBeDefined();
-    clock += 1;
+    tick(1);
     expect(cache.get("s")).toBeUndefined();
   });
 
   it("does not store a session that has already expired", () => {
-    const cache = new SessionCache({ now });
-    cache.set("s", { userId: "u", familyId: "f", expiresAt: clock }, clock);
+    const cache = newCache();
+    cache.set(
+      "s",
+      { userId: "u", familyId: "f", expiresAt: clocks.wall },
+      stampNow(),
+    );
     expect(cache.size).toBe(0);
   });
 
   it("evicts the least recently used entry beyond its bound", () => {
-    const cache = new SessionCache({ maxEntries: 2, now });
-    const live = { userId: "u", familyId: "f", expiresAt: clock + hour };
-    cache.set("a", live, clock);
-    cache.set("b", live, clock);
+    const cache = newCache({ maxEntries: 2 });
+    const live = { userId: "u", familyId: "f", expiresAt: clocks.wall + hour };
+    cache.set("a", live, stampNow());
+    cache.set("b", live, stampNow());
     expect(cache.get("a")).toBeDefined();
-    cache.set("c", live, clock);
+    cache.set("c", live, stampNow());
     expect(cache.size).toBe(2);
     expect(cache.get("b")).toBeUndefined();
     expect(cache.get("a")).toBeDefined();
@@ -75,58 +111,122 @@ describe("SessionCache (E2)", () => {
   });
 
   it("counts an entry's age from the start of its read, never from when the read finished", () => {
-    const cache = new SessionCache({ ttlMs: 30 * second, now });
-    const readStartedAt = clock;
-    clock += 29 * second; // a slow read finishes
+    const cache = newCache({ ttlMs: 30 * second });
+    const readStart = stampNow();
+    tick(29 * second); // a slow read finishes
     cache.set(
       "s",
-      { userId: "u", familyId: "f", expiresAt: clock + hour },
-      readStartedAt,
+      { userId: "u", familyId: "f", expiresAt: clocks.wall + hour },
+      readStart,
     );
-    clock += second - 1;
+    tick(second - 1);
     expect(cache.get("s")).toBeDefined();
-    clock += 1; // 30 s after the read began, not 30 s after it finished
+    tick(1); // 30 s after the read began, not 30 s after it finished
     expect(cache.get("s")).toBeUndefined();
   });
 
   it("stores nothing for a read that took the whole TTL", () => {
-    const cache = new SessionCache({ ttlMs: 30 * second, now });
-    const readStartedAt = clock;
-    clock += 30 * second;
+    const cache = newCache({ ttlMs: 30 * second });
+    const readStart = stampNow();
+    tick(30 * second);
     cache.set(
       "s",
-      { userId: "u", familyId: "f", expiresAt: clock + hour },
-      readStartedAt,
+      { userId: "u", familyId: "f", expiresAt: clocks.wall + hour },
+      readStart,
     );
     expect(cache.size).toBe(0);
   });
 
-  it("does not let a clock that stepped back stretch an entry's life", () => {
-    const cache = new SessionCache({ ttlMs: 30 * second, now });
-    // A read that is stamped in the future (the clock stepped back since) is aged from now.
-    cache.set(
-      "s",
-      { userId: "u", familyId: "f", expiresAt: clock + hour },
-      clock + hour,
-    );
-    clock += 30 * second;
-    expect(cache.get("s")).toBeUndefined();
-    // An entry stored before the clock stepped back is dropped, not kept for the extra hour.
-    cache.set(
-      "t",
-      { userId: "u", familyId: "f", expiresAt: clock + hour },
-      clock,
-    );
-    clock -= 10 * second;
-    expect(cache.get("t")).toBeUndefined();
+  describe("wall-clock steps", () => {
+    const live = () => ({
+      userId: "u",
+      familyId: "f",
+      expiresAt: clocks.wall + hour,
+    });
+
+    it("cannot keep an entry past 30 real seconds when the wall clock is stepped back", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      cache.set("s", live(), stampNow());
+      tick(10 * second);
+      stepWall(-hour); // the wall clock jumps back an hour
+      tick(20 * second - 1);
+      expect(cache.get("s")).toBeDefined();
+      tick(1); // 30 s of real time since the read began
+      expect(cache.get("s")).toBeUndefined();
+    });
+
+    it("cannot keep an entry past 30 real seconds when the wall clock only ran slow", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      cache.set("s", live(), stampNow());
+      // 30 s of real time pass but the wall clock advanced 5 s (never earlier than the start).
+      clocks.mono += 30 * second;
+      clocks.wall += 5 * second;
+      expect(cache.get("s")).toBeUndefined();
+    });
+
+    it("does not end an entry early because the wall clock stepped back", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      cache.set("s", live(), stampNow());
+      stepWall(-hour);
+      tick(29 * second);
+      expect(cache.get("s")).toBeDefined();
+    });
+
+    it("keeps the absolute expiry: a wall clock that jumped forward past it ends the entry at once", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      cache.set(
+        "s",
+        { userId: "u", familyId: "f", expiresAt: clocks.wall + 10 * second },
+        stampNow(),
+      );
+      tick(second);
+      stepWall(10 * second); // wall clock is now past expiresAt, only 1 s of real time passed
+      expect(cache.get("s")).toBeUndefined();
+    });
+
+    it("cannot keep a session past its expiry when the wall clock is stepped back", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      // 10 s were left until expiresAt when the read started.
+      cache.set(
+        "s",
+        { userId: "u", familyId: "f", expiresAt: clocks.wall + 10 * second },
+        stampNow(),
+      );
+      tick(5 * second);
+      stepWall(-hour); // expiresAt now looks an hour away
+      tick(5 * second - 1);
+      expect(cache.get("s")).toBeDefined();
+      tick(1); // 10 s of real time since the read began: expired
+      expect(cache.get("s")).toBeUndefined();
+    });
+
+    it("caps the life of an entry stored late by the time that was left at the read's start", () => {
+      const cache = newCache({ ttlMs: 30 * second });
+      const readStart = stampNow();
+      tick(6 * second); // the read finishes 6 s in
+      stepWall(-hour); // and the wall clock was stepped back meanwhile
+      cache.set(
+        "s",
+        {
+          userId: "u",
+          familyId: "f",
+          expiresAt: readStart.wallMs + 10 * second,
+        },
+        readStart,
+      );
+      tick(4 * second - 1);
+      expect(cache.get("s")).toBeDefined();
+      tick(1);
+      expect(cache.get("s")).toBeUndefined();
+    });
   });
 
   it("invalidates every entry of one family and leaves other families", () => {
-    const cache = new SessionCache({ now });
-    const base = { userId: "u", expiresAt: clock + hour };
-    cache.set("a", { ...base, familyId: "f1" }, clock);
-    cache.set("b", { ...base, familyId: "f1" }, clock);
-    cache.set("c", { ...base, familyId: "f2" }, clock);
+    const cache = newCache();
+    const base = { userId: "u", expiresAt: clocks.wall + hour };
+    cache.set("a", { ...base, familyId: "f1" }, stampNow());
+    cache.set("b", { ...base, familyId: "f1" }, stampNow());
+    cache.set("c", { ...base, familyId: "f2" }, stampNow());
     const before = cache.generation;
     cache.invalidateFamily("f1");
     expect(cache.generation).toBe(before + 1);
@@ -138,34 +238,28 @@ describe("SessionCache (E2)", () => {
 
 // A database read the test can hold open, to place a revocation inside it.
 function gate<T>(): { promise: Promise<T>; release: (value: T) => void } {
-  let release!: (value: T) => void;
-  const promise = new Promise<T>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
+  const { promise, resolve } = Promise.withResolvers<T>();
+  return { promise, release: resolve };
 }
 
 describe("session authorizer (E2)", () => {
-  let clock = 1_000_000;
-  const now = (): number => clock;
   const claims = { userId: "u1", sessionId: "s1" };
   const liveRow = (overrides: Partial<SessionRow> = {}): SessionRow => ({
     userId: "u1",
     familyId: "f1",
-    expiresAt: new Date(clock + hour),
+    expiresAt: new Date(clocks.wall + hour),
     revokedAt: null,
     ...overrides,
   });
 
   function setup(load: (sessionId: string) => Promise<SessionRow | null>) {
-    const cache = new SessionCache({ now });
+    const cache = newCache();
     const revocations = new InMemoryRevocationStore(7 * 24 * hour);
     const loader = vi.fn(load);
     const authorize = createSessionAuthorizer({
       cache,
       revocations,
       load: loader,
-      now,
     });
     // What `markFamilyRevoked` does: mark, then drop the family's cached answers.
     const revoke = (familyId: string): symbol => {
@@ -176,9 +270,12 @@ describe("session authorizer (E2)", () => {
     return { cache, revocations, loader, authorize, revoke };
   }
 
-  afterEach(() => {
-    clock = 1_000_000;
-  });
+  // A database read that takes `latencyMs` of real time (both clocks) before it answers.
+  const slowRead =
+    (latencyMs: number, row: () => SessionRow | null) => async () => {
+      tick(latencyMs);
+      return row();
+    };
 
   it("reads the database once and answers repeats from the cache", async () => {
     const { authorize, loader } = setup(async () => liveRow());
@@ -192,8 +289,8 @@ describe("session authorizer (E2)", () => {
     const cases: (SessionRow | null)[] = [
       null,
       liveRow({ userId: "someone-else" }),
-      liveRow({ revokedAt: new Date(clock - 1) }),
-      liveRow({ expiresAt: new Date(clock) }),
+      liveRow({ revokedAt: new Date(clocks.wall - 1) }),
+      liveRow({ expiresAt: new Date(clocks.wall) }),
     ];
     for (const row of cases) {
       const { authorize, cache, loader } = setup(async () => row);
@@ -264,13 +361,13 @@ describe("session authorizer (E2)", () => {
   });
 
   it("stops answering true the moment the session's own expiry passes, inside the TTL", async () => {
-    const expiresAt = new Date(clock + 5 * second);
+    const expiresAt = new Date(clocks.wall + 5 * second);
     const { authorize, loader } = setup(async () => liveRow({ expiresAt }));
     expect(await authorize(claims)).toBe(true);
-    clock += 5 * second - 1;
+    tick(5 * second - 1);
     expect(await authorize(claims)).toBe(true);
     expect(loader).toHaveBeenCalledTimes(1);
-    clock += 1;
+    tick(1);
     expect(await authorize(claims)).toBe(false);
     expect(loader).toHaveBeenCalledTimes(2);
   });
@@ -279,8 +376,8 @@ describe("session authorizer (E2)", () => {
     const read = gate<SessionRow>();
     const { authorize, cache } = setup(() => read.promise);
     const pending = authorize(claims);
-    read.release(liveRow({ expiresAt: new Date(clock + 5 * second) }));
-    clock += 5 * second;
+    read.release(liveRow({ expiresAt: new Date(clocks.wall + 5 * second) }));
+    tick(5 * second);
     expect(await pending).toBe(false);
     expect(cache.size).toBe(0);
   });
@@ -289,20 +386,13 @@ describe("session authorizer (E2)", () => {
     let row: SessionRow | null = liveRow();
     const { authorize, loader } = setup(async () => row);
     expect(await authorize(claims)).toBe(true);
-    row = liveRow({ revokedAt: new Date(clock) });
-    clock += maxSessionCacheTtlMs - 1;
+    row = liveRow({ revokedAt: new Date(clocks.wall) });
+    tick(maxSessionCacheTtlMs - 1);
     expect(await authorize(claims)).toBe(true);
-    clock += 1;
+    tick(1);
     expect(await authorize(claims)).toBe(false);
     expect(loader).toHaveBeenCalledTimes(2);
   });
-
-  // A database read that takes `latencyMs` of (synthetic) time.
-  const slowRead =
-    (latencyMs: number, row: () => SessionRow | null) => async () => {
-      clock += latencyMs;
-      return row();
-    };
 
   it("allows a read that finished just inside the budget, but only for what is left of it", async () => {
     const { authorize, loader } = setup(
@@ -312,7 +402,7 @@ describe("session authorizer (E2)", () => {
     // 29.999 s after the read began, 1 ms of the budget is left; not a fresh 30 s.
     expect(await authorize(claims)).toBe(true);
     expect(loader).toHaveBeenCalledTimes(1);
-    clock += 1;
+    tick(1);
     expect(await authorize(claims)).toBe(true);
     expect(loader).toHaveBeenCalledTimes(2);
   });
@@ -340,26 +430,24 @@ describe("session authorizer (E2)", () => {
     for (const row of [
       null,
       liveRow({ userId: "someone-else" }),
-      liveRow({ revokedAt: new Date(clock) }),
+      liveRow({ revokedAt: new Date(clocks.wall) }),
     ]) {
       const { authorize, cache } = setup(
         slowRead(maxSessionCacheTtlMs * 2, () => row),
       );
       expect(await authorize(claims)).toBe(false);
       expect(cache.size).toBe(0);
-      clock = 1_000_000;
     }
   });
 
   it("denies a slow read whose session expired or was revoked while it ran", async () => {
     const { authorize, revoke } = setup(async () => {
-      clock += 40 * second;
+      tick(40 * second);
       revoke("f1");
-      return liveRow({ expiresAt: new Date(clock + hour) });
+      return liveRow({ expiresAt: new Date(clocks.wall + hour) });
     });
     expect(await authorize(claims)).toBe(false);
-    clock = 1_000_000;
-    const expiresAt = new Date(clock + 10 * second);
+    const expiresAt = new Date(clocks.wall + 10 * second);
     const expiring = setup(slowRead(40 * second, () => liveRow({ expiresAt })));
     // The row expires 10 s after the read began; the read ends 40 s in: expired, not stale.
     expect(await expiring.authorize(claims)).toBe(false);
@@ -368,7 +456,7 @@ describe("session authorizer (E2)", () => {
   it("recovers on the next request after a refused slow read", async () => {
     let latency = maxSessionCacheTtlMs;
     const { authorize, cache, loader } = setup(async () => {
-      clock += latency;
+      tick(latency);
       return liveRow();
     });
     await expect(authorize(claims)).rejects.toBeInstanceOf(
@@ -388,22 +476,131 @@ describe("session authorizer (E2)", () => {
       return liveRow();
     });
     expect(await authorize(claims)).toBe(true);
-    clock += maxSessionCacheTtlMs; // the entry has aged out
+    tick(maxSessionCacheTtlMs); // the entry has aged out
     fail = true;
     await expect(authorize(claims)).rejects.toThrow("database down");
   });
 
-  it("never allows a request on a read that took the whole budget, under random latencies", async () => {
+  describe("wall-clock steps during a lookup", () => {
+    // Fixed before any step, so a stepped clock cannot move the session's own expiry.
+    let farExpiry: Date;
+    beforeEach(() => {
+      farExpiry = new Date(clocks.wall + 24 * hour);
+    });
+
+    // A read of `monoMs` of real time during which the wall clock advanced `wallMs` instead.
+    const driftingRead =
+      (monoMs: number, wallMs: number, row: () => SessionRow | null) =>
+      async () => {
+        clocks.mono += monoMs;
+        clocks.wall += wallMs;
+        return row();
+      };
+
+    it("refuses a read that took 30 real seconds although the wall clock stepped back during it", async () => {
+      // Wall time at the end is EARLIER than at the start: the wall age is negative.
+      const { authorize, cache } = setup(
+        driftingRead(maxSessionCacheTtlMs, -hour, () =>
+          liveRow({ expiresAt: farExpiry }),
+        ),
+      );
+      await expect(authorize(claims)).rejects.toBeInstanceOf(
+        SessionCheckUnavailableError,
+      );
+      expect(cache.size).toBe(0);
+    });
+
+    it("refuses a read that took 30 real seconds although the wall clock advanced only 5 s", async () => {
+      // Never earlier than the start, but delayed: wall elapsed 5 s, real elapsed 30 s.
+      const { authorize, cache } = setup(
+        driftingRead(maxSessionCacheTtlMs, 5 * second, () =>
+          liveRow({ expiresAt: farExpiry }),
+        ),
+      );
+      await expect(authorize(claims)).rejects.toBeInstanceOf(
+        SessionCheckUnavailableError,
+      );
+      expect(cache.size).toBe(0);
+    });
+
+    it("does not refuse a quick read because the wall clock jumped forward by an hour", async () => {
+      const { authorize } = setup(
+        driftingRead(50, hour, () =>
+          liveRow({ expiresAt: new Date(clocks.wall + 3 * hour) }),
+        ),
+      );
+      expect(await authorize(claims)).toBe(true);
+    });
+
+    it("stores a timely read for the monotonic rest of the budget even if the wall clock stepped back", async () => {
+      const { authorize, cache } = setup(
+        driftingRead(10 * second, -hour, () =>
+          liveRow({ expiresAt: farExpiry }),
+        ),
+      );
+      expect(await authorize(claims)).toBe(true);
+      clocks.mono += 20 * second - 1;
+      expect(cache.get(claims.sessionId)).toBeDefined();
+      clocks.mono += 1;
+      expect(cache.get(claims.sessionId)).toBeUndefined();
+    });
+
+    it("denies a session that expired in real time during the read although the stepped-back wall clock still shows it alive", async () => {
+      const expiresAt = new Date(clocks.wall + 10 * second);
+      // 12 s of real time pass, the wall clock is stepped back an hour: expiresAt looks far away.
+      const { authorize, cache } = setup(
+        driftingRead(12 * second, -hour, () => liveRow({ expiresAt })),
+      );
+      expect(await authorize(claims)).toBe(false);
+      expect(cache.size).toBe(0);
+    });
+
+    it("keeps the absolute expiry on the wall clock: a session past expiresAt is denied", async () => {
+      const expiresAt = new Date(clocks.wall + 10 * second);
+      const { authorize } = setup(
+        driftingRead(second, 10 * second, () => liveRow({ expiresAt })),
+      );
+      // Only 1 s of real time passed, but the wall clock is now past expiresAt.
+      expect(await authorize(claims)).toBe(false);
+    });
+
+    it("serves a hit for at most 30 real seconds whatever the wall clock does in between", async () => {
+      const { authorize, loader } = setup(async () =>
+        liveRow({ expiresAt: farExpiry }),
+      );
+      expect(await authorize(claims)).toBe(true);
+      tick(10 * second);
+      stepWall(-hour);
+      tick(10 * second);
+      expect(await authorize(claims)).toBe(true);
+      expect(loader).toHaveBeenCalledTimes(1);
+      tick(10 * second); // 30 real seconds since the read began
+      expect(await authorize(claims)).toBe(true);
+      expect(loader).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("never allows a request on a read that took the whole budget, under random latencies and wall steps", async () => {
     let seed = 0x51f15e;
     const random = (): number => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
       return seed / 0x100000000;
     };
     for (let round = 0; round < 500; round += 1) {
-      clock = 1_000_000;
+      clocks.mono = 5_000;
+      clocks.wall = 1_700_000_000_000;
       const latency = Math.floor(random() * 2 * maxSessionCacheTtlMs);
-      const { authorize, cache } = setup(slowRead(latency, () => liveRow()));
-      const startedAt = clock;
+      // Whatever the wall clock does during the read: back, slow, normal, or forward.
+      const wallDelta = [-hour, 0, latency / 3, latency, hour][
+        Math.floor(random() * 5)
+      ]!;
+      const expiresAt = new Date(clocks.wall + 24 * hour);
+      const { authorize, cache } = setup(async () => {
+        clocks.mono += latency;
+        clocks.wall += wallDelta;
+        return liveRow({ expiresAt });
+      });
+      const startedAt = clocks.mono;
       let allowed: boolean | "refused";
       try {
         allowed = await authorize(claims);
@@ -414,10 +611,12 @@ describe("session authorizer (E2)", () => {
       // Allowed exactly when the read left some of the budget, refused otherwise.
       expect(allowed).toBe(latency < maxSessionCacheTtlMs ? true : "refused");
       if (allowed === true) {
-        // The entry dies when the budget measured from the read's start runs out.
-        clock = startedAt + maxSessionCacheTtlMs - 1;
+        // The entry dies when the monotonic budget measured from the read's start runs out,
+        // whatever the wall clock does afterwards.
+        clocks.mono = startedAt + maxSessionCacheTtlMs - 1;
+        clocks.wall -= hour;
         expect(cache.get(claims.sessionId)).toBeDefined();
-        clock = startedAt + maxSessionCacheTtlMs;
+        clocks.mono = startedAt + maxSessionCacheTtlMs;
         expect(cache.get(claims.sessionId)).toBeUndefined();
       } else {
         expect(cache.size).toBe(0);
