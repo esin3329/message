@@ -117,7 +117,17 @@ function run(
   return promise;
 }
 
-export type Stack = { databaseFile: string; stop: () => Promise<void> };
+export type Stack = {
+  databaseFile: string;
+  /**
+   * Restarts the API process on the same database. D1's abuse limits (five sign-ups per hour per
+   * address, ...) live in the API's memory, so this gives the run a fresh budget: globalSetup
+   * spends five sign-ups on the shared accounts, and the sign-up scenarios need their own.
+   * Only call it while no session exists (the revocation registry is in memory too).
+   */
+  resetAbuseLimits: () => Promise<void>;
+  stop: () => Promise<void>;
+};
 
 // Starts an isolated stack: a temporary SQLite file migrated with the real migrations, the API
 // from source, and the production web build behind `vite preview` (same-origin proxy to the API).
@@ -134,6 +144,8 @@ export async function startStack(): Promise<Stack> {
   const running: ManagedProcess[] = [];
   const stack: Stack = {
     databaseFile,
+    resetAbuseLimits: () =>
+      Promise.reject(new Error("the API has not been started yet")),
     stop: async () => {
       for (const processInfo of running.reverse()) await stop(processInfo);
       rmSync(directory, {
@@ -186,12 +198,21 @@ export async function startStack(): Promise<Stack> {
       { ...process.env, CSP_MODE: "enforce" },
     );
 
-    const api = launch("API", ["--import", "tsx/esm", "src/index.ts"], {
-      cwd: apiDirectory,
-      env: apiEnvironment,
-    });
-    running.push(api);
-    await waitUntilReady(api, `${apiUrl}/api/health`, 30_000);
+    const startApi = async (): Promise<ManagedProcess> => {
+      const api = launch("API", ["--import", "tsx/esm", "src/index.ts"], {
+        cwd: apiDirectory,
+        env: apiEnvironment,
+      });
+      running[0] = api;
+      await waitUntilReady(api, `${apiUrl}/api/health`, 30_000);
+      return api;
+    };
+    await startApi();
+    stack.resetAbuseLimits = async () => {
+      const current = running[0];
+      if (current) await stop(current);
+      await startApi();
+    };
 
     const web = launch(
       "web preview",
