@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { logger } from "./logger.js";
 
 // G3: in-process metrics. There is no scrape endpoint on purpose (nothing to expose or protect):
@@ -36,6 +37,9 @@ export type HistogramSnapshot = {
   buckets: Record<string, number>;
 };
 export type MetricsSnapshot = {
+  run: string;
+  runStartedAt: number;
+  seq: number;
   counters: Record<string, number>;
   gauges: Record<string, number>;
   histograms: Record<string, HistogramSnapshot>;
@@ -75,6 +79,24 @@ export class Metrics {
   readonly #gauges = new Map<string, Map<string, () => number>>();
   readonly #histograms = new Map<string, Map<string, Series>>();
   readonly #rejected = new Map<RejectReason, number>();
+  // Epoch of the values held here: `run` is random per process start (it names nothing about
+  // a browser, user or host), `runStartedAt` is the start time in ms since the Unix epoch and
+  // `seq` counts snapshots from 1. A reader treats (run, seq) as the position in the stream:
+  // histograms are cumulative within a run only, and a new `run` means everything restarted
+  // from zero, even when its counts happen to be equal to or larger than the previous ones.
+  #run = "";
+  #runStartedAt = 0;
+  #seq = 0;
+
+  constructor() {
+    this.#startEpoch();
+  }
+
+  #startEpoch(): void {
+    this.#run = randomUUID();
+    this.#runStartedAt = Date.now();
+    this.#seq = 0;
+  }
 
   define(definition: MetricDefinition): void {
     if (this.#definitions.has(definition.name))
@@ -199,7 +221,11 @@ export class Metrics {
         series.windowMax = 0;
       }
     }
+    this.#seq += 1;
     return {
+      run: this.#run,
+      runStartedAt: this.#runStartedAt,
+      seq: this.#seq,
       counters,
       gauges,
       histograms,
@@ -211,11 +237,14 @@ export class Metrics {
   }
 
   // Clears recorded values and gauge readers; definitions stay (they are code, not state).
+  // Cleared values are a new epoch: a fresh run id and sequence, so that a reader never sees the
+  // counters of one run go backwards.
   reset(): void {
     this.#counters.clear();
     this.#gauges.clear();
     this.#histograms.clear();
     this.#rejected.clear();
+    this.#startEpoch();
   }
 }
 

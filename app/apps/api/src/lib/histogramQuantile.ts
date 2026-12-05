@@ -32,30 +32,49 @@ function bounds(histogram: Cumulative): [number, number][] {
     .sort((a, b) => a[0] - b[0]);
 }
 
-// Samples recorded between two snapshots of the same process. Counters only grow, so a smaller
-// count means the process restarted in between: the later snapshot then holds everything since
-// the restart (what happened between the last old snapshot and the restart is lost).
-export function histogramDelta(
-  earlier: Cumulative | undefined,
+export function sameBounds(a: Cumulative, b: Cumulative): boolean {
+  const keys = Object.keys(a.buckets);
+  return (
+    keys.length === Object.keys(b.buckets).length &&
+    keys.every((key) => Object.hasOwn(b.buckets, key))
+  );
+}
+
+// Samples recorded between two snapshots of the SAME run (`later` minus `earlier`). Counters of
+// one run only grow, so anything else is not a measurement: a smaller count or bucket, or a
+// different set of bucket bounds, gives `undefined` and never a guess. A restart is not
+// detected here (it cannot be told from the numbers alone, an equal or larger count after a
+// restart looks like growth); the run id in the log line is what separates runs, see
+// histogramWindow.ts.
+export function subtractHistogram(
   later: Cumulative,
-): Cumulative {
-  if (!earlier || later.count < earlier.count) return later;
+  earlier: Cumulative,
+): Cumulative | undefined {
+  if (!sameBounds(later, earlier) || later.count < earlier.count)
+    return undefined;
   const buckets: Record<string, number> = {};
-  for (const [bound, cumulative] of Object.entries(later.buckets))
-    buckets[bound] = cumulative - (earlier.buckets[bound] ?? 0);
+  for (const [bound, cumulative] of Object.entries(later.buckets)) {
+    const delta = cumulative - earlier.buckets[bound]!;
+    if (delta < 0) return undefined;
+    buckets[bound] = delta;
+  }
   return { count: later.count - earlier.count, buckets };
 }
 
-// Adds histograms that share the same bucket bounds (series of one metric, or instances).
-export function sumHistograms(histograms: readonly Cumulative[]): Cumulative {
-  const buckets: Record<string, number> = {};
-  let count = 0;
-  for (const histogram of histograms) {
-    count += histogram.count;
-    for (const [bound, cumulative] of Object.entries(histogram.buckets))
-      buckets[bound] = (buckets[bound] ?? 0) + cumulative;
-  }
-  return { count, buckets };
+// Adds `delta` into `total` in place. Both must have the same bucket bounds.
+export function addHistogram(total: Cumulative, delta: Cumulative): void {
+  total.count += delta.count;
+  for (const [bound, cumulative] of Object.entries(delta.buckets))
+    total.buckets[bound] = (total.buckets[bound] ?? 0) + cumulative;
+}
+
+export function emptyLike(shape: Cumulative): Cumulative {
+  return {
+    count: 0,
+    buckets: Object.fromEntries(
+      Object.keys(shape.buckets).map((key) => [key, 0]),
+    ),
+  };
 }
 
 // Samples at or below `bound`. `bound` must be one of the bucket bounds: for any other number

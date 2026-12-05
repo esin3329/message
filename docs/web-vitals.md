@@ -78,9 +78,9 @@
 
 ### 5.1 데이터
 
-`metrics` 로그 줄의 히스토그램은 **프로세스 시작 이후 누적**이다. 버킷은 `le` 누적(`+Inf` = `count`)이다. 어떤 구간의 분포는 그 구간 끝 줄과 처음 줄의 차이다. 프로세스가 재시작하면 누적값이 줄어드니, 줄어든 줄은 "재시작 이후 전부"로 읽는다(재시작 직전 마지막 줄 이후의 표본은 잃는다).
+`metrics` 로그 줄의 히스토그램은 **한 run(프로세스 시작 이후) 안에서 누적**이다. 버킷은 `le` 누적(`+Inf` = `count`)이다. 어떤 구간의 분포는 그 구간의 snapshot 차이를 더한 것이다. 프로세스가 재시작하면 새 `run` id가 붙고 누적이 0부터 다시 시작한다(5.3의 epoch 정책). 재시작 뒤 count가 이전과 같거나 커도 증가로 오해하지 않는다.
 
-줄에 인스턴스 id가 없다. 인스턴스가 여럿이면 **인스턴스별 로그를 따로** 모아 계산하고(로그 수집기가 붙이는 호스트/파드 라벨로 구분), 같은 입력에 섞지 않는다. 서로 다른 인스턴스의 차이를 빼면 의미가 없다. 같은 지표의 버킷은 인스턴스 사이에서 더해도 된다.
+줄에 호스트나 인스턴스 id는 없다(run id는 프로세스 시작마다 무작위로 만든 값일 뿐이다). 인스턴스가 여럿이면 **인스턴스별 로그를 따로** 모아 한 인스턴스씩 계산하고(로그 수집기가 붙이는 호스트/파드 라벨로 나눈다), 같은 입력에 섞지 않는다. 섞인 입력은 도구가 거부한다. 같은 지표의 인스턴스별 버킷은 구간이 같다면 더해도 된다.
 
 ### 5.2 판별 규칙
 
@@ -95,26 +95,51 @@ p75가 기준 `T` 이하 ⇔ `T` 이하 표본이 75 % 이상 ⇔ `buckets["T"] 
 
 `page`, `target` 라벨이 있는 지표는 **같은 이름의 시리즈를 모두 더해서** 전체 분포를 만들고, 라벨별 분포는 시리즈 하나씩 본다.
 
-### 5.3 도구
+### 5.3 도구와 입력 계약
 
-저장소 안의 도구가 위 규칙을 구현한다(`apps/api/src/tools/web-vitals-p75.ts`, 순수 함수는 `lib/histogramQuantile.ts`).
+저장소 안의 도구가 위 규칙을 구현한다(`apps/api/src/tools/web-vitals-p75.ts`). 구간 집계는 `lib/histogramWindow.ts`, 순수 함수는 `lib/histogramQuantile.ts`다.
 
 ```sh
 cd app/apps/api
 node --import tsx/esm src/tools/web-vitals-p75.ts [--from-start] [--series] < api.log
 ```
 
-한 줄에 지표 하나: 표본 수, p75가 들어 있는 구간 `(lower, upper]`, 구간 안 보간값, 판정. 입력의 첫 `metrics` 줄이 기준선이다(로그가 프로세스 시작부터면 `--from-start`). `--series`는 시리즈별로 보여 준다.
+입력은 **API 인스턴스 하나의 로그를 시간순으로** 흘려 넣는다(스트림으로 읽는다). 메모리는 시리즈 수(라벨 조합, 수십 개)와 버킷 수에만 비례하고 로그 길이나 재시작 횟수와는 무관하다. 시리즈별 누적합과 현재 run의 직전 snapshot 하나만 갖는다. 시리즈나 그룹이 128개를 넘으면 입력을 거부한다(`series_limit`).
+
+첫 `#` 줄은 요약이다(처리한 snapshot 수, run 수, 재시작 수, 건너뛴 줄의 종류별 수). 이어서 지표 하나에 한 줄: 표본 수, p75가 들어 있는 구간 `(lower, upper]`, 구간 안 보간값, 판정. 입력의 첫 snapshot이 기준선이다(로그가 프로세스 시작부터면 `--from-start`). `--series`는 시리즈별로 보여 준다.
 
 ```
-web_vitals.lcp	samples=200	p75 in (2500, 3000]	estimate=2583.333	rating=needs-improvement
+# snapshots=4 runs=2 restarts=1 skipped: legacy=1 malformed=0 duplicate=0 out_of_order=0
+web_vitals.lcp	samples=400	p75 in (0, 2500]	estimate=2343.750	rating=good	incomplete=restart-loss
 ```
 
-도구 없이 한 시리즈의 판정만 보려면 `jq`로 충분하다.
+종료 코드: `0` 완전한 결과, `3` 일부 그룹을 제외함(출력에 `excluded=` 로 표시), `2` 입력을 거부함(`mixed_runs`, `series_limit`, 쓸 수 있는 snapshot 없음).
+
+#### epoch와 입력 처리 정책
+
+`metrics` 줄마다 `run`(프로세스 시작마다 만든 무작위 UUID, 브라우저·사용자·호스트와 무관), `runStartedAt`(시작 시각, ms)과 `seq`(run 안에서 1부터 snapshot마다 1씩 증가)가 붙는다. 히스토그램은 **한 run 안에서만 누적**이다. 숫자만 보고 재시작을 알 수는 없다. 재시작 뒤 count가 이전과 같거나 더 클 수도 있다. 그래서 새 `run`이 곧 재시작이고, 새 run은 0부터 센 것으로 읽는다. 맞지 않는 입력은 섞지 않고 아래 정책대로 처리하며 개수를 요약에 남긴다.
+
+| 입력 | 처리 |
+| --- | --- |
+| `run`/`seq`가 없는 줄(이 계약 이전의 로그) | 건너뜀 (`legacy`). 식별할 수 없는 줄은 섞지 않는다. |
+| 필드 형식이 틀린 줄(`seq` < 1, 정수가 아닌 count, `+Inf` ≠ `count`, 경계가 커질 때 줄어드는 누적, 같은 run인데 다른 `runStartedAt`) | 줄 전체를 건너뜀 (`malformed`). 줄의 일부만 반영하지 않는다. |
+| 같은 run의 같은 `seq` 반복 | 반복을 건너뜀 (`duplicate`). |
+| 같은 run에서 `seq`가 이전보다 작음(역순) | 건너뜀 (`out_of_order`). 누락된 줄은 해가 없다. 다음 snapshot의 누적값에 포함된다. |
+| 지금 run보다 늦게 시작한 적이 없는 다른 run이 나타남(인스턴스 여럿이 섞임, 이전 run으로 되돌아감, 시계가 되감김) | **입력 거부** (`mixed_runs`, 종료 코드 2). 서로 다른 프로세스의 누적값은 구별할 수 없으므로 인스턴스별로 로그를 나눠 따로 돌린다. |
+| 같은 run 안에서 count나 버킷이 줄어듦(음수 delta), 또는 버킷 경계가 바뀜 | 그 **그룹만 제외** (`counter_decrease`, `schema_changed`). 이후 증가해도 되살리지 않는다. 다른 그룹은 유지한다. |
+| run 사이에 버킷 경계가 바뀜(배포로 버킷 변경) | 그 그룹 제외 (`schema_changed`). 경계가 다른 분포를 더하지 않는다. |
+
+불완전한 구간과 손실:
+
+- **재시작 직전의 손실.** 죽은 run이 마지막으로 남긴 snapshot 이후에 센 표본은 로그에 없다. 재시작마다 최대 한 보고 주기(기본 60 s)의 표본을 잃는다. 재시작이 있으면 각 지표 줄에 `incomplete=restart-loss`를 붙인다. 정상 종료는 같은 손실이 생길 수 있다(종료 때 마지막 snapshot을 따로 남기지 않는다).
+- 첫 snapshot 이전의 표본(기준선 이전), 건너뛴 줄이 있는 구간은 부분 구간이다. 요약의 `skipped`가 0이 아니면 그 수만큼의 snapshot이 반영되지 않았다는 뜻이다. 누적값이므로 이어지는 snapshot이 있으면 표본 자체는 보존되고, 구간의 끝에서 어긋날 수 있다.
+- 입력의 처음과 끝이 run 중간이면 그 앞뒤의 표본은 구간 밖이다.
+
+도구 없이 한 시리즈의 판정만 보려면 `jq`로 충분하다. **한 run만** 고른다(`$run`). 재시작을 가로지르지 못한다.
 
 ```sh
-jq -s --arg k 'web_vitals.lcp{page=room}' --arg le 2500 '
-  [.[] | select(.event=="metrics") | .histograms[$k] // {count:0,buckets:{}}]
+jq -s --arg run "$RUN_ID" --arg k 'web_vitals.lcp{page=room}' --arg le 2500 '
+  [.[] | select(.event=="metrics" and .run==$run) | .histograms[$k] // {count:0,buckets:{}}]
   | (.[-1].count - .[0].count) as $n
   | ((.[-1].buckets[$le] // 0) - (.[0].buckets[$le] // 0)) as $g
   | {samples:$n, within:$g, p75_within_threshold: (if $n>0 then ($g*4 >= $n*3) else null end)}' api.log
@@ -139,7 +164,7 @@ jq -s --arg k 'web_vitals.lcp{page=room}' --arg le 2500 '
 - **상한에 걸린 묶음은 사라진다.** `web_vitals.batches{result=rate_limited}`가 0이 아니면 그 시간대의 분포는 일부만 반영한 것이다. 이 지표를 같이 보고, 한도(`WEB_VITALS_MAX_BATCHES_PER_MINUTE`)나 표본 비율을 조정한다.
 - **인증 없는 엔드포인트다.** 출처 검사와 상한이 있어도 다른 클라이언트가 값을 지어 보낼 수 있다(브라우저 밖에서는 `Origin`을 마음대로 쓸 수 있다). 분포를 흔들 수는 있지만 개인정보나 권한과는 닿지 않는다. 보안·과금 판단에 쓰는 지표가 아니다.
 - **표본 수가 적으면 판정하지 않는다.** 100건 미만의 p75는 잡음이다. 낮은 표본 비율(0.1)로는 트래픽이 적은 서비스에서 구간이 길어진다.
-- **재시작 구간 손실.** 프로세스가 재시작하면 마지막 `metrics` 줄 이후의 표본을 잃는다(최대 한 주기, 기본 60 s).
+- **재시작 구간 손실.** 재시작한 run은 0부터 정확히 세지만, 죽은 run이 마지막 `metrics` 줄 이후에 센 표본은 로그에 없다(재시작마다 최대 한 주기, 기본 60 s). 5.3 참고.
 - **`ack_rtt`의 `timeout`**: 값이 10 s로 고정이므로 모든 시리즈를 더한 p75를 끌어올린다. 정상 응답의 속도를 보려면 `outcome=ok` 시리즈를 따로 본다.
 - Lighthouse(실험실)와는 다른 값이다. 같은 기준으로 비교하지 않는다(기기, 네트워크, 이력 길이가 다르다).
 
@@ -153,7 +178,8 @@ jq -s --arg k 'web_vitals.lcp{page=room}' --arg le 2500 '
 
 ## 6. 검증
 
-- API: `lib/webVitals.unit.test.ts`(계약, 라벨 닫힘, 시리즈 상한), `lib/histogramQuantile.unit.test.ts`(p75 판정과 근사 한계), `web-vitals.integration.test.ts`(기본 꺼짐 404, 출처·타입·크기·한도, 거부 시 아무것도 기록하지 않음, 쿠키·토큰·본문이 로그에 없음).
+- API: `lib/webVitals.unit.test.ts`(계약, 라벨 닫힘, 시리즈 상한), `lib/histogramQuantile.unit.test.ts`(p75 판정과 근사 한계, 같은 run의 차이), `lib/histogramWindow.unit.test.ts`(재시작 뒤 같은/큰/작은 count, 중복·역순·legacy·형식 오류 줄, 섞인 run 거부, 카운터 감소 제외, 긴 스트림, 상태 크기와 그룹 상한), `lib/metrics.epoch.unit.test.ts`(run/seq 부여), `web-vitals.integration.test.ts`(기본 꺼짐 404, 출처·타입·크기·한도, 거부 시 아무것도 기록하지 않음, 쿠키·토큰·본문이 로그에 없음).
 - 웹: `vitals/*.test.ts`(설정 읽기, 범주화, 필드 단위 재구성과 상한, 요청 옵션과 본문), `messageSync.resync.test.ts`(재연결 공백 측정).
 - 웹과 API가 같은 묶음 예시(`sharedFixture`)를 각자 테스트한다.
-- 실제 브라우저(Chromium 계열 웹뷰)에서 빌드된 앱이 `text/plain`, `Origin`, 쿠키·`Referer`·`Authorization` 없이 LCP 한 건을 보내는 것을 확인했다. 이 웹뷰는 페이지를 떠날 때 `visibilityState`가 `hidden`이 되지 않아 `web-vitals`가 CLS와 INP를 보고하지 않았다. 그 두 지표의 라이브러리 경로는 단위 테스트(라이브러리 모의)로만 확인했다.
+- 실제 Chromium(155, 헤드리스)에서 고정 포트 없이 확인했다. 임시 포트에서 빌드된 앱을 서빙하고 실제 `createWebVitalsRoute`로 요청을 받았다. 느린 클릭 핸들러로 INP를, 입력 뒤 500 ms 이상 지나 요소를 밀어 CLS를 만들고, 다른 탭을 앞으로 가져와 페이지를 숨겼다(`visibilityState: hidden`). 서버에 `lcp`, `inp`(`target: button`, 입력 지연 2.3 ms / 처리 161.8 ms / 표시 19.9 ms), `cls`(0.137)가 `text/plain`, 실제 `Origin`, 쿠키·`Referer`·`Authorization` 없음으로 도착했고, API가 모두 `204`로 받아 `web_vitals.lcp/inp/inp_phase/cls`에 기록했다. CLS는 숨김 직후 라이브러리가 늦게 보고해 별도 묶음으로 갔다(브라우저의 "숨김 상태에서 도착한 표본은 즉시 전송" 경로). 이 확인은 일회성 스크립트이고 저장소에 커밋하지 않았다(E2E는 G4 소유).
+- 한계: 실제 브라우저 확인은 Chromium 한 종류의 한 번의 실행이다. Firefox, Safari의 지표 지원과 모바일 기기는 확인하지 않았다. Paseo 내장 브라우저(Electron 웹뷰)는 페이지를 떠날 때 `visibilityState`가 `hidden`이 되지 않아 CLS와 INP가 보고되지 않았다. 이는 웹뷰의 동작이고 위 Chromium에서는 나타나지 않았다.

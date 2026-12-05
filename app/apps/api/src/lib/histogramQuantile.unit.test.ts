@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  histogramDelta,
+  addHistogram,
+  emptyLike,
   p75,
   rate,
-  sumHistograms,
+  subtractHistogram,
   type Cumulative,
 } from "./histogramQuantile.js";
 import { Metrics, metrics as shared } from "./metrics.js";
@@ -147,28 +148,45 @@ describe("p75 from cumulative buckets", () => {
   });
 });
 
-describe("windows over cumulative snapshots", () => {
-  it("subtracts bucket-wise and sums series and instances", () => {
+describe("differences of cumulative snapshots of one run", () => {
+  it("subtracts bucket-wise and adds deltas in place", () => {
     const buckets = [100, 200];
     const early = record(buckets, [50, 150]);
     const late = record(buckets, [50, 150, 150, 250]);
-    expect(histogramDelta(early, late)).toEqual({
+    const delta = subtractHistogram(late, early)!;
+    expect(delta).toEqual({
       count: 2,
       buckets: { "100": 0, "200": 1, "+Inf": 2 },
     });
-    expect(sumHistograms([early, early]).count).toBe(4);
-    expect(sumHistograms([early, early]).buckets["200"]).toBe(4);
+    const total = emptyLike(early);
+    addHistogram(total, delta);
+    addHistogram(total, delta);
+    expect(total).toEqual({
+      count: 4,
+      buckets: { "100": 0, "200": 2, "+Inf": 4 },
+    });
   });
 
-  it("treats a smaller count as a restart and takes everything since it", () => {
+  it("is not a measurement when a count or a bucket went down", () => {
     const buckets = [100, 200];
     const before = record(buckets, [50, 150, 150]);
-    const afterRestart = record(buckets, [50]);
-    expect(histogramDelta(before, afterRestart)).toBe(afterRestart);
+    // Same count, but samples moved between buckets: that is not growth either.
+    const moved = record(buckets, [150, 150, 150]);
+    expect(subtractHistogram(record(buckets, [50]), before)).toBeUndefined();
+    expect(subtractHistogram(moved, before)).toBeUndefined();
   });
 
-  it("a series first seen in a later snapshot counts in full", () => {
-    const later = record([100], [50, 60]);
-    expect(histogramDelta(undefined, later)).toBe(later);
+  it("is not a measurement when the bucket bounds differ", () => {
+    expect(
+      subtractHistogram(record([100, 300], [50]), record([100, 200], [50])),
+    ).toBeUndefined();
+  });
+
+  it("an identical snapshot is an empty delta", () => {
+    const same = record([100], [50, 60]);
+    expect(subtractHistogram(same, same)).toEqual({
+      count: 0,
+      buckets: { "100": 0, "+Inf": 0 },
+    });
   });
 });
