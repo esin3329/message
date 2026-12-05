@@ -13,12 +13,14 @@ import {
   type VerifiedAccessToken,
 } from "../lib/session.js";
 import { allowedOrigins } from "../lib/constants.js";
-import { messageSendLimiter } from "../lib/rateLimit.js";
+import { rateLimits } from "../lib/rateLimit.js";
 import {
   conversationRoom,
   excludedRooms,
   pendingRoom,
   registerExpiredRooms,
+  sessionRoom,
+  userRoom,
 } from "./broadcast.js";
 import {
   ClientIdConflictError,
@@ -68,7 +70,9 @@ class HandshakeRejectedError extends Error {
 
 // E1: exclusion rooms replace the per-recipient checks the broadcast used to do. All three are
 // maintained synchronously by the in-memory adapter. An async adapter such as Redis needs
-// the H1 redesign to preserve this boundary.
+// the H1 redesign to preserve this boundary. REST-triggered emits and room operations go through
+// `Broadcaster` (lib/realtime.ts), which states the same synchronous, single-process contract;
+// the message broadcast below stays in this file because it is part of the socket server itself.
 // A socket sits in `exp:<ceil(expiresAt / 10s)>`. Every bucket whose start time has passed is
 // excluded, so a socket stops receiving up to 10s before its actual expiry (the safe direction)
 // and never receives anything after it, even if the disconnect timer is late.
@@ -291,8 +295,8 @@ export function attachSocketServer(
         socket.disconnect(true);
         return;
       }
-      socket.join(`user:${socket.data.userId}`);
-      socket.join(`session:${socket.data.familyId}`);
+      socket.join(userRoom(socket.data.userId));
+      socket.join(sessionRoom(socket.data.familyId));
       socket.join(initialHeads.map(({ roomId }) => `conversation:${roomId}`));
       await options.onSetupStage?.(socket, "joined");
       // A revocation that landed between the final read and the join must still be caught.
@@ -443,7 +447,7 @@ export function attachSocketServer(
   ): Promise<void> {
     if (typeof ack !== "function") return;
     // D1: one token per send for every socket of the user; checked before any work is done.
-    const limit = messageSendLimiter.consume(socket.data.userId);
+    const limit = rateLimits.messageSend.consume(socket.data.userId);
     if (!limit.allowed) {
       ack({
         error: {

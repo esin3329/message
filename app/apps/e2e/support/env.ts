@@ -8,7 +8,10 @@ export const webUrl = `http://localhost:${webPort}`;
 export type Account = { username: string; password: string };
 
 // Sign-ups are limited per IP (D1: 5 per hour) and a username may log in 5 times per minute, so
-// the run registers a fixed set once and every spec file owns accounts of its own:
+// the run registers a fixed set once and every spec file owns accounts of its own. The five
+// registrations use the whole sign-up budget; globalSetup then restarts the API
+// (Stack.resetAbuseLimits), and scenarios that sign up themselves (onboarding.spec.ts through the
+// form, conversation.spec.ts through REST) draw on the renewed budget with accounts of their own.
 //   alice, bob  messaging.spec.ts (one login each for the file), two-browsers.spec.ts
 //   carol       auth-tabs.spec.ts, auth-expiry.spec.ts, realtime-list.spec.ts
 //   dave        auth-recovery.spec.ts

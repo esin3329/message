@@ -3,11 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { extractViolations, logViolation } from "../lib/cspReport.js";
 import { allowedOrigins } from "../lib/constants.js";
 import { errorBody } from "../lib/errors.js";
-import {
-  clientAddress,
-  cspReportLimiter,
-  limitRequests,
-} from "../lib/rateLimit.js";
+import { clientAddress, rateLimits, limitRequests } from "../lib/rateLimit.js";
 
 const maxBodyBytes = 16 * 1024;
 const reportTypes = ["application/csp-report", "application/reports+json"];
@@ -16,7 +12,7 @@ const reportTypes = ["application/csp-report", "application/reports+json"];
 // involved, so it is unauthenticated; abuse is bounded by the body size and a per-address limit.
 const cspReport = new Hono().post(
   "/",
-  limitRequests(cspReportLimiter, (c) => {
+  limitRequests(rateLimits.cspReport, (c) => {
     const address = clientAddress(c);
     return address === undefined ? undefined : `ip:${address}`;
   }),

@@ -11,6 +11,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     const accounts: Partial<Accounts> = {};
     for (const name of accountNames)
       accounts[name] = await registerAccount(`e2e-${name}`);
+    // The five shared accounts used the whole sign-up budget (D1); the sign-up scenarios get a
+    // fresh one. No session exists yet, so nothing is lost with the API's in-memory state.
+    await stack.resetAbuseLimits();
     publishRun(accounts as Accounts, stack.databaseFile);
   } catch (error) {
     await stack.stop();

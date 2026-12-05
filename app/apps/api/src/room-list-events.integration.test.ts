@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { io as createSocketClient } from "socket.io-client";
 import { prisma } from "./lib/db.js";
-import { roomCreateLimiter } from "./lib/rateLimit.js";
+import { rateLimits } from "./lib/rateLimit.js";
 import {
   markFamilyRevoked,
   unmarkFamilyRevoked,
@@ -92,7 +92,7 @@ describe("room list notices (F3)", () => {
 
   beforeAll(async () => {
     allowAllSends();
-    vi.spyOn(roomCreateLimiter, "hit").mockReturnValue({ allowed: true });
+    vi.spyOn(rateLimits.roomCreate, "hit").mockReturnValue({ allowed: true });
     realtime = await startRealtime();
     alice = await registerUser("alice");
     bob = await registerUser("bob");
@@ -267,7 +267,7 @@ describe("room, list, and member notices honor the exclusion rooms (F3/E1)", () 
 
   beforeAll(async () => {
     allowAllSends();
-    vi.spyOn(roomCreateLimiter, "hit").mockReturnValue({ allowed: true });
+    vi.spyOn(rateLimits.roomCreate, "hit").mockReturnValue({ allowed: true });
     realtime = await startRealtime({
       now: () => fakeNow,
       onSetupStage: async (socket, stage) => {
