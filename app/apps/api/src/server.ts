@@ -117,7 +117,14 @@ export async function startServer(
     const budget = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), shutdownTimeoutMs);
     });
+    // Set once the result is decided. Nothing started on behalf of this shutdown may outlive
+    // it: the sweep below is cleared in finish(), and work that finishes after the budget
+    // (the drain continues in the background, it cannot be cancelled) never creates one.
+    let over = false;
+    let sweep: ReturnType<typeof setInterval> | undefined;
     const finish = (completed: boolean): ShutdownResult => {
+      over = true;
+      clearInterval(sweep);
       clearTimeout(timer);
       const result = {
         completed,
@@ -142,7 +149,9 @@ export async function startServer(
       // A connection that served a request while shutdown ran becomes idle only after its
       // response was written, which is after the task ended, so idle ones are swept until the
       // server has closed them all.
-      const sweep = setInterval(() => httpServer.closeIdleConnections(), 25);
+      if (over) return "abandoned" as const;
+      sweep = setInterval(() => httpServer.closeIdleConnections(), 25);
+      sweep.unref();
       try {
         await closed;
       } finally {

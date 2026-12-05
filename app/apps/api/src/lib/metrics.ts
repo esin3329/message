@@ -263,6 +263,8 @@ metrics.define({
   unit: "count",
   labels: ["source", "code"],
 });
+// A1: refresh requests answered from the grace window (no client identifiers are attached).
+metrics.define({ type: "counter", name: "auth.refresh_grace", unit: "count" });
 
 // E3: field Core Web Vitals. Bounds include the "good" and "poor" thresholds at the 75th
 // percentile: LCP 2500 / 4000 ms, INP 200 / 500 ms, CLS 0.1 / 0.25 (unitless score).

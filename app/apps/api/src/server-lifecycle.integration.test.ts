@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import net from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   io as createSocketClient,
@@ -28,6 +29,7 @@ import {
 const started: ServerHandle[] = [];
 const sockets: ClientSocket[] = [];
 const releases: (() => void)[] = [];
+const rawConnections: net.Socket[] = [];
 
 function deferred() {
   let release!: () => void;
@@ -111,6 +113,7 @@ beforeEach(() => {
 afterEach(async () => {
   for (const release of releases.splice(0)) release();
   for (const socket of sockets.splice(0)) socket.close();
+  for (const connection of rawConnections.splice(0)) connection.destroy();
   for (const server of started.splice(0)) {
     await server.shutdown("test");
     server.httpServer.closeAllConnections();
@@ -293,6 +296,58 @@ describe("shutdown waits for every kind of database work before closing Prisma",
 });
 
 describe("shutdown budget", () => {
+  it("creates no sweep timer when the last work ends after the budget", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const server = await start({ shutdownTimeoutMs: 100 });
+    const user = await registerUser("late");
+    const roomId = await createRoom(user);
+    const socket = await connectReady(`http://127.0.0.1:${server.port}`, user);
+    sockets.push(socket);
+    // A half-sent request keeps the HTTP close pending after the last task ended.
+    const stalled = net.connect(server.port, "127.0.0.1");
+    rawConnections.push(stalled);
+    await new Promise<void>((resolve) => stalled.once("connect", resolve));
+    stalled.write("GET /api/health HTTP/1.1\r\nHost: localhost\r\n");
+    const held = hold(prisma, "$transaction", () => {});
+    socket.emit("message:send", { roomId, text: "late" }, () => {});
+    await held.reached;
+
+    const result = await server.shutdown("test");
+    expect(result).toMatchObject({ completed: false, pendingWork: 1 });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // The last task ends after the result was returned. The drain carries on in the
+    // background, and it must not start sweeping connections for a shutdown that is over,
+    // even though the HTTP server is still open.
+    held.release();
+    await lifecycle.whenIdle();
+    await flush();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears a running sweep before it returns when the HTTP close is delayed", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const server = await start({ shutdownTimeoutMs: 300 });
+    // A connection that sent only part of a request is neither idle nor registered work, so
+    // the HTTP server cannot finish closing while it stays open.
+    const stalled = net.connect(server.port, "127.0.0.1");
+    rawConnections.push(stalled);
+    await new Promise<void>((resolve) => stalled.once("connect", resolve));
+    stalled.write("GET /api/health HTTP/1.1\r\nHost: localhost\r\n");
+    await flush();
+    await lifecycle.whenIdle();
+    // The two purge timers.
+    expect(vi.getTimerCount()).toBe(2);
+
+    const shutdown = server.shutdown("test");
+    await flush();
+    // The work is idle at once, so the sweep exists while the close is pending.
+    expect(vi.getTimerCount()).toBe(1);
+    const result = await shutdown;
+
+    expect(result).toMatchObject({ completed: false, pendingWork: 0 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it("returns incomplete and leaves the database open when work outlasts the budget", async () => {
     const server = await start({ shutdownTimeoutMs: 100 });
     const user = await registerUser("stuck");
