@@ -44,4 +44,14 @@ describe("ReloginDialog", () => {
     dialog.dispatchEvent(cancel);
     expect(cancel.defaultPrevented).toBe(true);
   });
+
+  it("offers the saved credentials to the password manager (F8)", () => {
+    render(
+      <ReloginDialog username="alice" onLogin={vi.fn()} onLogout={vi.fn()} />,
+    );
+    const username = document.getElementById("relogin-username");
+    const password = document.getElementById("relogin-password");
+    expect(username).toHaveProperty("autocomplete", "username");
+    expect(password).toHaveProperty("autocomplete", "current-password");
+  });
 });

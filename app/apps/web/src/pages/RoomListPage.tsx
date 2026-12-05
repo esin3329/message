@@ -26,6 +26,9 @@ async function fetchRooms(
   return page;
 }
 
+// F6: how many suggested rooms a newcomer sees (the most active ones, C2).
+const suggestedRoomCount = 3;
+
 export default function RoomListPage(): ReactElement {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -37,6 +40,7 @@ export default function RoomListPage(): ReactElement {
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
   const creatingRef = useRef(false);
+  const newRoomInput = useRef<HTMLInputElement>(null);
   const mineQuery = useInfiniteQuery({
     queryKey: ["rooms", "mine"],
     initialPageParam: undefined as string | undefined,
@@ -45,22 +49,36 @@ export default function RoomListPage(): ReactElement {
     // F3: coming back to the tab shows the current lists.
     refetchOnWindowFocus: true,
   });
-  const browseQuery = useInfiniteQuery({
-    queryKey: ["rooms", "discover", browseSearch.trim()],
+  const discoverRooms = (q: string) => ({
+    queryKey: ["rooms", "discover", q],
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) =>
-      fetchRooms(
-        {
-          scope: "discover",
-          ...(browseSearch.trim() ? { q: browseSearch.trim() } : {}),
-        },
-        pageParam,
-      ),
-    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+    queryFn: ({ pageParam }: { pageParam: string | undefined }) =>
+      fetchRooms({ scope: "discover", ...(q ? { q } : {}) }, pageParam),
+    getNextPageParam: (lastPage: RoomPage) => lastPage.nextCursor ?? undefined,
     refetchOnWindowFocus: true,
   });
-  useRoomListRealtime(user?.id);
+  const browseQuery = useInfiniteQuery(discoverRooms(browseSearch.trim()));
+  const { mineUnverified } = useRoomListRealtime(user?.id);
   const mineRooms = mineQuery.data?.pages.flatMap((page) => page.rooms) ?? [];
+  // F6: the user is known to have no joined room. An empty cache is not enough: the list must
+  // have loaded without error, nothing may be refetching it (focus, invalidation, a failed
+  // retry), and no notice about this user's own memberships may be waiting for its refetch.
+  // Otherwise a stale "empty" would send a user who just joined or created a room back to the
+  // newcomer guide.
+  // The suggestions are the unfiltered discover list — the same cache entry as the browse list
+  // when no search is typed, so the realtime patches reach both.
+  const noRoomsYet =
+    mineQuery.isSuccess &&
+    !mineQuery.isFetching &&
+    !mineUnverified &&
+    mineRooms.length === 0;
+  const suggestionsQuery = useInfiniteQuery({
+    ...discoverRooms(""),
+    enabled: noRoomsYet,
+  });
+  const suggestedRooms = (
+    suggestionsQuery.data?.pages.flatMap((page) => page.rooms) ?? []
+  ).slice(0, suggestedRoomCount);
   const browseRooms =
     browseQuery.data?.pages.flatMap((page) => page.rooms) ?? [];
 
@@ -132,6 +150,64 @@ export default function RoomListPage(): ReactElement {
           <span>•••</span>
         </div>
       </section>
+      {noRoomsYet && (
+        <section
+          className="onboarding-panel"
+          aria-labelledby="onboarding-title"
+        >
+          <span className="eyebrow">GET STARTED</span>
+          <h2 id="onboarding-title">첫 대화를 시작해 볼까요?</h2>
+          <div className="onboarding-paths">
+            <div className="onboarding-path">
+              <h3>추천 방 참여</h3>
+              <p>요즘 대화가 활발한 방이에요.</p>
+              {suggestionsQuery.isPending ? (
+                <p className="onboarding-note">추천 방을 불러오는 중…</p>
+              ) : suggestionsQuery.isError && !suggestionsQuery.data ? (
+                <p className="form-error" role="alert">
+                  {errorMessage(suggestionsQuery.error)}{" "}
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => void suggestionsQuery.refetch()}
+                  >
+                    다시 시도
+                  </button>
+                </p>
+              ) : suggestedRooms.length ? (
+                <ul className="onboarding-rooms">
+                  {suggestedRooms.map((room) => (
+                    <li key={room.id}>
+                      <Link
+                        className="onboarding-room"
+                        to={`/rooms/${room.id}`}
+                      >
+                        <strong>{room.name}</strong>
+                        <small>{room.memberCount}명 참여</small>
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="onboarding-note">
+                  아직 둘러볼 방이 없어요. 첫 번째 방을 만들어 보세요.
+                </p>
+              )}
+            </div>
+            <div className="onboarding-path">
+              <h3>새 방 만들기</h3>
+              <p>이름만 정하면 바로 대화를 시작할 수 있어요.</p>
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => newRoomInput.current?.focus()}
+              >
+                방 이름 정하러 가기
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
       <section className="room-section">
         <div className="section-heading">
           <div>
@@ -151,6 +227,7 @@ export default function RoomListPage(): ReactElement {
           <label htmlFor="new-room">새 대화방 이름</label>
           <input
             id="new-room"
+            ref={newRoomInput}
             required
             placeholder="새 대화방 이름"
             value={roomName}

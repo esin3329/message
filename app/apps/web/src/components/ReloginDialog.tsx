@@ -75,6 +75,7 @@ export function ReloginDialog({
           id="relogin-password"
           name="password"
           minLength={12}
+          autoComplete="current-password"
           required
           autoFocus
         />

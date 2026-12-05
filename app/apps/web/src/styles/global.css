@@ -229,6 +229,11 @@ p {
   color: var(--color-fg-muted);
   font-size: 0.74rem;
 }
+.field-error {
+  margin: -0.2rem 0 0.45rem;
+  color: var(--color-danger);
+  font-size: 0.74rem;
+}
 .primary-button {
   justify-content: center;
   gap: 0.8rem;
@@ -366,6 +371,66 @@ p {
 .create-room-form .primary-button {
   flex: 0 0 auto;
 }
+/* F6: shown above the room sections while the user has joined no room. */
+.onboarding-panel {
+  width: min(100%, 760px);
+  margin: 0 auto 2rem;
+  padding: 1.25rem;
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.onboarding-panel h2 {
+  margin: 0.25rem 0 1rem;
+  font-size: 1.25rem;
+  letter-spacing: -0.04em;
+}
+.onboarding-paths {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1rem;
+}
+.onboarding-path h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+.onboarding-path > p,
+.onboarding-note {
+  margin: 0.25rem 0 0.75rem;
+  color: var(--color-fg-muted);
+  font-size: 0.82rem;
+}
+.onboarding-rooms {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.onboarding-room {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: var(--tap-target);
+  padding: 0.4rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+.onboarding-room:hover {
+  border-color: var(--color-accent);
+}
+.onboarding-room strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.88rem;
+}
+.onboarding-room small {
+  flex: 0 0 auto;
+  color: var(--color-fg-muted);
+  font-size: 0.75rem;
+}
 .room-list {
   display: grid;
   gap: 0.65rem;
@@ -485,6 +550,38 @@ p {
 }
 .message-own {
   margin-left: auto;
+}
+/* F4: a bubble that continues the sender's run sits close to the previous one; the spacer takes
+   the avatar's place so the bubbles stay aligned. */
+.message-continued {
+  margin-top: 0.12rem;
+}
+.message-continued .message-body {
+  border-top-left-radius: 0.3rem;
+}
+.message-own.message-continued .message-body {
+  border-top-left-radius: 1rem;
+  border-top-right-radius: 0.3rem;
+}
+.message-avatar-spacer {
+  flex: 0 0 auto;
+  width: 2rem;
+}
+/* F4: where the calendar day changes. */
+.date-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.9rem 0 0.5rem;
+  color: var(--color-fg-muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.date-divider::before,
+.date-divider::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--color-border);
 }
 .message-body {
   display: grid;

@@ -34,6 +34,23 @@ describe("accessible inputs and theme preference", () => {
     ).toContain("숨기기");
   });
 
+  it("uses current-password unless the form asks for a new one (F8)", () => {
+    render(
+      <>
+        <PasswordInput id="sign-in" />
+        <PasswordInput id="sign-up" autoComplete="new-password" />
+      </>,
+    );
+    expect(document.getElementById("sign-in")).toHaveProperty(
+      "autocomplete",
+      "current-password",
+    );
+    expect(document.getElementById("sign-up")).toHaveProperty(
+      "autocomplete",
+      "new-password",
+    );
+  });
+
   it("persists all three theme choices and updates browser color-scheme", async () => {
     const user = userEvent.setup();
     render(
