@@ -1,11 +1,12 @@
 import { expect, newSession, test, type Session } from "../support/fixtures.js";
-import { expectNoAxeViolations, type KnownViolation } from "../support/axe.js";
+import { expectNoAxeViolations } from "../support/axe.js";
 import {
   createRoom,
   roomHeading,
   sendMessage,
   signIn,
   signUp,
+  toggleTheme,
   backToRoomList,
   expectMessage,
 } from "../support/pages.js";
@@ -17,18 +18,6 @@ import { webUrl } from "../support/env.js";
 // own is what the API accepts. The sign-ups here come from the budget that globalSetup renews
 // (Stack.resetAbuseLimits); every scenario signs up its own account through the form.
 test.describe.configure({ mode: "serial" });
-
-// Found by axe, outside this package's scope to fix (web styles): the live field-problem text
-// (.field-error, 11.84px in #b95f54 on #fffefa) has a contrast of 4.31:1, below the 4.5:1 that
-// WCAG 1.4.3 asks of normal-size text. Reported with the PR; delete these entries once the colour is fixed.
-const fieldErrorContrast: KnownViolation[] = [
-  "#username-problem",
-  "#password-problem",
-].map((target) => ({
-  rule: "color-contrast",
-  target,
-  reason: "field-error colour is 4.31:1 on the light card (needs 4.5:1)",
-}));
 
 test("/login과 /signup은 각자 주소·제목·자동완성을 가지고 탭으로 오가며, 로그인하지 않은 /rooms는 /login으로 간다", async ({
   page,
@@ -106,11 +95,12 @@ test("가입 폼은 입력하는 동안 규칙을 알리고, 규칙에 어긋난
     page.getByText("12자 이상 입력해 주세요 (지금 5자)"),
   ).toBeVisible();
   await expect(password).toHaveAttribute("aria-invalid", "true");
-  await expectNoAxeViolations(
-    page,
-    "/signup with field problems",
-    fieldErrorContrast,
-  );
+  // The problem text is small: its colour must reach 4.5:1 on the card in both themes.
+  await toggleTheme(page, "light");
+  await expectNoAxeViolations(page, "/signup with field problems (light)");
+  await toggleTheme(page, "dark");
+  await expectNoAxeViolations(page, "/signup with field problems (dark)");
+  await toggleTheme(page, "system");
 
   await page.getByRole("button", { name: "계정 만들기" }).click();
   await expect(page).toHaveURL(/\/signup$/);
