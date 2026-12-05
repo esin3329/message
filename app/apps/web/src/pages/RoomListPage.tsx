@@ -58,12 +58,20 @@ export default function RoomListPage(): ReactElement {
     refetchOnWindowFocus: true,
   });
   const browseQuery = useInfiniteQuery(discoverRooms(browseSearch.trim()));
-  useRoomListRealtime(user?.id);
+  const { mineUnverified } = useRoomListRealtime(user?.id);
   const mineRooms = mineQuery.data?.pages.flatMap((page) => page.rooms) ?? [];
-  // F6: no joined room yet. The suggestions are the unfiltered discover list — the same cache
-  // entry as the browse list when no search is typed, so the realtime patches reach both.
+  // F6: the user is known to have no joined room. An empty cache is not enough: the list must
+  // have loaded without error, nothing may be refetching it (focus, invalidation, a failed
+  // retry), and no notice about this user's own memberships may be waiting for its refetch.
+  // Otherwise a stale "empty" would send a user who just joined or created a room back to the
+  // newcomer guide.
+  // The suggestions are the unfiltered discover list — the same cache entry as the browse list
+  // when no search is typed, so the realtime patches reach both.
   const noRoomsYet =
-    mineQuery.isSuccess && !mineQuery.isError && mineRooms.length === 0;
+    mineQuery.isSuccess &&
+    !mineQuery.isFetching &&
+    !mineUnverified &&
+    mineRooms.length === 0;
   const suggestionsQuery = useInfiniteQuery({
     ...discoverRooms(""),
     enabled: noRoomsYet,

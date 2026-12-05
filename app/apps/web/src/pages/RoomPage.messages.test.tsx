@@ -1,4 +1,11 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -93,17 +100,24 @@ vi.mock("react-virtuoso", () => ({
   Virtuoso: ({
     data,
     itemContent,
+    computeItemKey,
     startReached,
   }: {
     data: unknown[];
     itemContent: (index: number, item: unknown) => React.ReactNode;
+    computeItemKey?: (index: number, item: unknown) => React.Key;
     startReached?: () => void;
   }) => {
     hub.startReached = startReached ?? null;
     return (
       <div>
         {data.map((item, index) => (
-          <div key={index}>{itemContent(index, item)}</div>
+          // Keyed like the real Virtuoso (computeItemKey). Keying by index remounted every row
+          // behind a row that appeared or disappeared (the unread divider goes away when the
+          // read mark lands), detaching a button between the test's lookup and its click.
+          <div key={computeItemKey ? computeItemKey(index, item) : index}>
+            {itemContent(index, item)}
+          </div>
         ))}
       </div>
     );
@@ -591,19 +605,34 @@ describe("RoomPage message flow (B1)", () => {
 
     renderRoom();
     await screen.findByText("메시지 14");
-    expect(dividers()).toEqual(["2026년 11월 25일 (수)"]);
+    // Older history exists and nothing says the day differs: no divider, and in particular none
+    // above the oldest row (it would vanish when the older page arrives and shift the list).
+    expect(dividers()).toEqual([]);
     expect(authors()).toEqual(["bob", "carol"]);
+    const rowOf = (text: string): HTMLElement =>
+      screen.getByText(text).closest("article")!.parentElement!;
+    expect(rowOf("메시지 12").querySelector(".date-divider")).toBeNull();
     expect(screen.getAllByRole("article")).toHaveLength(3);
 
     await waitFor(() => expect(hub.startReached).not.toBeNull());
     act(() => hub.startReached!());
     await screen.findByText("메시지 9");
     expect(screen.getAllByRole("article")).toHaveLength(6);
+    // The start of the history opens with its own date; the change to the 25th is drawn below
+    // the last message of the 24th. The row that used to be oldest still has no divider.
     expect(dividers()).toEqual([
       "2026년 11월 24일 (화)",
       "2026년 11월 25일 (수)",
     ]);
+    expect(rowOf("메시지 12").querySelector(".date-divider")).toBeNull();
+    expect(rowOf("메시지 9").querySelector(".date-divider")).not.toBeNull();
     // bob opens each day; his run on the 25th is one label, and carol is a new sender.
     expect(authors()).toEqual(["bob", "bob", "carol"]);
+    // Every article names its sender for assistive technology, shown or not: the row that shows
+    // the name can be virtualised away.
+    const senders = ["bob", "bob", "bob", "bob", "bob", "carol"];
+    screen.getAllByRole("article").forEach((article, index) => {
+      expect(within(article).getByText(senders[index]!)).toBeTruthy();
+    });
   });
 });

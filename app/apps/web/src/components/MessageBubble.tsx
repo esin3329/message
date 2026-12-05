@@ -26,13 +26,18 @@ export function MessageBubble({
   // F4: set by the room screen from the neighbouring rows; a bubble shown alone has none.
   layout?: MessageLayout | null;
 }): ReactElement {
-  const dayLabel = layout?.dayStart ? formatDayLabel(message.createdAt) : null;
+  const headerLabel = layout?.dayHeader
+    ? formatDayLabel(message.createdAt)
+    : null;
+  const footerLabel = layout?.dayBreakAfter
+    ? formatDayLabel(layout.dayBreakAfter)
+    : null;
   const continued = layout?.continued === true;
   return (
     <>
-      {dayLabel && (
+      {headerLabel && (
         <p className="date-divider">
-          <time dateTime={message.createdAt}>{dayLabel}</time>
+          <time dateTime={message.createdAt}>{headerLabel}</time>
         </p>
       )}
       <article
@@ -52,6 +57,11 @@ export function MessageBubble({
         <div className="message-body">
           {!own && !continued && (
             <span className="message-author">{message.sender.username}</span>
+          )}
+          {/* A continued bubble draws no name, but each article must still say who wrote it: the
+              row above can be virtualised away, and screen-reader users move article by article. */}
+          {!own && continued && (
+            <span className="sr-only">{message.sender.username}</span>
           )}
           <p>{message.text}</p>
           <time
@@ -85,6 +95,11 @@ export function MessageBubble({
           )}
         </div>
       </article>
+      {footerLabel && layout?.dayBreakAfter && (
+        <p className="date-divider">
+          <time dateTime={layout.dayBreakAfter}>{footerLabel}</time>
+        </p>
+      )}
     </>
   );
 }

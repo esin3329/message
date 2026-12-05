@@ -175,6 +175,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
   });
   // Deduplicate by id so a live message that arrives during initial history loading is not rendered twice
   // once the refetched page containing it resolves.
+  const hasMore = Boolean(messagesQuery.hasNextPage);
   const messages = useMemo(() => {
     const merged =
       messagesQuery.data?.pages
@@ -264,7 +265,7 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
         marked.splice(index, 0, { key: "unread-divider", kind: "unread" });
     }
     // F4: dividers and grouping come last, after every marker is in place: a marker ends a run.
-    const layouts = layoutMessages(marked);
+    const layouts = layoutMessages(marked, { historyStart: !hasMore });
     return marked.map((row, index) =>
       row.kind === "message" ? { ...row, layout: layouts[index] } : row,
     );
@@ -277,8 +278,8 @@ function RoomConversation({ roomId }: { roomId: string }): ReactElement {
     boundaries,
     readSeq,
     entryReadSeq,
+    hasMore,
   ]);
-  const hasMore = Boolean(messagesQuery.hasNextPage);
   const fetchOlderPage = messagesQuery.fetchNextPage;
 
   // InfiniteQuery can still replace data while loading initial or older history (N04).

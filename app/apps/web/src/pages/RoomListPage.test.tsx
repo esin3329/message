@@ -263,5 +263,158 @@ describe("방 목록 (F3, F5)", () => {
         screen.queryByRole("region", { name: "첫 대화를 시작해 볼까요?" }),
       ).toBeNull();
     });
+
+    describe("빈 목록이 확정되지 않은 동안에는 보이지 않는다", () => {
+      const guide = { name: "첫 대화를 시작해 볼까요?" } as const;
+      const mineCalls = (): number =>
+        hub.roomsGet.mock.calls.filter(([arg]) => arg.query.scope === "mine")
+          .length;
+      const selfJoined = {
+        roomId: "mine-1",
+        userId: "user-1",
+        memberCount: 3,
+      };
+
+      it("본인 가입 알림이 오면 디바운스로 재조회하기 전부터 숨기고, 재조회 결과가 가입이면 그대로 둔다", async () => {
+        mine = [];
+        renderList();
+        await screen.findByRole("region", guide);
+        const before = mineCalls();
+
+        act(() => hub.emit("member:*", selfJoined));
+        // Immediately, before the 300 ms quiet period has even started a refetch.
+        expect(screen.queryByRole("region", guide)).toBeNull();
+        expect(mineCalls()).toBe(before);
+
+        mine = [entry("mine-1", { isMember: true, role: "member" })];
+        expect(
+          await screen.findByRole("link", { name: /방 mine-1/ }),
+        ).toBeTruthy();
+        expect(screen.queryByRole("region", guide)).toBeNull();
+      });
+
+      it("본인 알림 뒤 재조회해도 여전히 비어 있으면 온보딩이 돌아온다", async () => {
+        mine = [];
+        renderList();
+        await screen.findByRole("region", guide);
+        act(() => hub.emit("member:*", selfJoined));
+        expect(screen.queryByRole("region", guide)).toBeNull();
+        expect(await screen.findByRole("region", guide)).toBeTruthy();
+        expect(mineCalls()).toBeGreaterThan(1);
+      });
+
+      it("내가 만든 방 알림도 같다", async () => {
+        mine = [];
+        renderList();
+        await screen.findByRole("region", guide);
+        act(() =>
+          hub.emit("room:created", {
+            roomId: "new-1",
+            name: "방 new-1",
+            createdAt: "2026-01-03T00:00:00.000Z",
+            createdById: "user-1",
+          }),
+        );
+        expect(screen.queryByRole("region", guide)).toBeNull();
+        expect(await screen.findByRole("region", guide)).toBeTruthy();
+      });
+
+      it("내 방 목록에 없는 방의 멤버용 활동 알림은 가입 가능성을 뜻하므로 숨긴다", async () => {
+        mine = [];
+        renderList();
+        await screen.findByRole("region", guide);
+        act(() =>
+          hub.emit("room:activity", {
+            roomId: "elsewhere",
+            lastMessageAt: "2026-01-04T00:00:00.000Z",
+            lastMessage: {
+              text: "안녕",
+              sender: { id: "u2", username: "bob" },
+              createdAt: "2026-01-04T00:00:00.000Z",
+            },
+          }),
+        );
+        expect(screen.queryByRole("region", guide)).toBeNull();
+        expect(await screen.findByRole("region", guide)).toBeTruthy();
+      });
+
+      it("다른 사람의 가입·방 생성 알림은 숨기지 않고 내 방 목록도 다시 읽지 않는다", async () => {
+        mine = [];
+        renderList();
+        await screen.findByRole("region", guide);
+        const before = mineCalls();
+
+        act(() => {
+          hub.emit("member:*", { ...selfJoined, userId: "u2" });
+          hub.emit("room:created", {
+            roomId: "open-9",
+            name: "방 open-9",
+            createdAt: "2026-01-03T00:00:00.000Z",
+            createdById: "u2",
+          });
+        });
+        discover = [entry("open-9"), entry("open-1")];
+        expect(screen.getByRole("region", guide)).toBeTruthy();
+        // Past the quiet period the browse list is refreshed; the guide never left.
+        await waitFor(() =>
+          expect(
+            screen.getAllByRole("link", { name: /방 open-9/ }).length,
+          ).toBeGreaterThan(0),
+        );
+        expect(screen.getByRole("region", guide)).toBeTruthy();
+        expect(mineCalls()).toBe(before);
+      });
+
+      it("목록을 다시 확인하는 동안에는 숨기고, 확인 결과가 가입이면 보이지 않는다", async () => {
+        mine = [];
+        const queryClient = renderList();
+        await screen.findByRole("region", guide);
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => (release = resolve));
+        hub.roomsGet.mockImplementation(async ({ query }) => {
+          if (query.scope === "mine") await held;
+          return {
+            ok: true,
+            json: async () => ({
+              rooms: query.scope === "mine" ? mine : discover,
+              nextCursor: null,
+            }),
+          };
+        });
+
+        void queryClient.invalidateQueries({ queryKey: ["rooms", "mine"] });
+        await waitFor(() =>
+          expect(screen.queryByRole("region", guide)).toBeNull(),
+        );
+        mine = [entry("mine-1", { isMember: true, role: "member" })];
+        release();
+        expect(
+          await screen.findByRole("link", { name: /방 mine-1/ }),
+        ).toBeTruthy();
+        expect(screen.queryByRole("region", guide)).toBeNull();
+      });
+
+      it("다시 확인하다 실패한 상태에서는 오래된 빈 목록을 확정으로 쓰지 않는다", async () => {
+        mine = [];
+        const queryClient = renderList();
+        await screen.findByRole("region", guide);
+        hub.roomsGet.mockImplementation(async ({ query }) =>
+          query.scope === "mine"
+            ? { ok: false, status: 503, json: async () => ({}) }
+            : {
+                ok: true,
+                json: async () => ({ rooms: discover, nextCursor: null }),
+              },
+        );
+
+        void queryClient.invalidateQueries({ queryKey: ["rooms", "mine"] });
+        await waitFor(() =>
+          expect(queryClient.getQueryState(["rooms", "mine"])?.status).toBe(
+            "error",
+          ),
+        );
+        expect(screen.queryByRole("region", guide)).toBeNull();
+      });
+    });
   });
 });
