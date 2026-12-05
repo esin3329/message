@@ -2,8 +2,6 @@ import { Hono, type Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import { zValidator } from "@hono/zod-validator";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { getConnInfo } from "@hono/node-server/conninfo";
-import { rateLimiter } from "hono-rate-limiter";
 import { z } from "zod";
 import { logger } from "../lib/logger.js";
 import { metrics } from "../lib/metrics.js";
@@ -14,12 +12,10 @@ import { checkOrigin } from "../lib/originPolicy.js";
 import {
   clientAddress,
   limitRequests,
-  loginFailureTracker,
-  refreshLimiter,
-  registerLimiter,
+  rateLimits,
   tooManyRequests,
 } from "../lib/rateLimit.js";
-import { getRealtimeServer } from "../lib/realtime.js";
+import { getBroadcaster } from "../lib/realtime.js";
 import {
   createSession,
   findRefreshFamilyId,
@@ -73,10 +69,10 @@ function putRefreshCookie(
   setCookie(c, refreshCookie, token, cookieOptions);
 }
 
-const loginLimit = rateLimiter({
-  windowMs: 60_000,
-  limit: 5,
-  keyGenerator: async (c) => {
+// D1: five login attempts per minute per username and address.
+const loginLimit = limitRequests<AuthEnv>(
+  rateLimits.loginAttempt,
+  async (c) => {
     let username = "invalid";
     try {
       const body: unknown = await c.req.raw.clone().json();
@@ -90,17 +86,9 @@ const loginLimit = rateLimiter({
     } catch {
       username = "invalid";
     }
-    let address = "local";
-    try {
-      address = getConnInfo(c).remote.address ?? address;
-    } catch {
-      address = "local";
-    }
-    return `${username}:${address}`;
+    return `${username}:${clientAddress(c) ?? "local"}`;
   },
-  handler: (c) =>
-    c.json(errorBody("RATE_LIMITED", "요청 횟수를 초과했습니다"), 429),
-});
+);
 
 // D3: the endpoints that act on the refresh cookie accept only requests that provably come from
 // an allowed origin. It runs before any limiter, so a rejected request never spends a family's
@@ -127,9 +115,9 @@ const addressKey = (c: Context<AuthEnv>): string | undefined => {
   return address === undefined ? undefined : `ip:${address}`;
 };
 // D1: five registrations per hour per address.
-const registerLimit = limitRequests<AuthEnv>(registerLimiter, addressKey);
+const registerLimit = limitRequests<AuthEnv>(rateLimits.register, addressKey);
 // D1: ten refreshes per minute per session family; unknown cookies fall back to the address.
-const refreshLimit = limitRequests<AuthEnv>(refreshLimiter, async (c) => {
+const refreshLimit = limitRequests<AuthEnv>(rateLimits.refresh, async (c) => {
   const token = getCookie(c, refreshCookie);
   const familyId = token ? await findRefreshFamilyId(token) : null;
   return familyId ? `family:${familyId}` : addressKey(c);
@@ -153,11 +141,11 @@ const auth = new Hono<{ Variables: AuthVariables }>()
     const body = c.req.valid("json");
     const account = normalizeUsername(body.username);
     // D1: per-account failure accounting, independent of the client address.
-    const blocked = loginFailureTracker.check(account);
+    const blocked = rateLimits.loginFailures.check(account);
     if (!blocked.allowed) return tooManyRequests(c, blocked.retryAfterMs);
     const user = await authenticateUser(account, body.password);
     if (!user) {
-      loginFailureTracker.recordFailure(account);
+      rateLimits.loginFailures.recordFailure(account);
       return c.json(
         errorBody(
           "INVALID_CREDENTIALS",
@@ -166,7 +154,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
         401,
       );
     }
-    loginFailureTracker.reset(account);
+    rateLimits.loginFailures.reset(account);
     const session = await createSession(user.id);
     putRefreshCookie(c, session.refreshToken);
     return c.json({
@@ -185,9 +173,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
     const result = await rotateSession(token);
     if (result.status !== "ok") {
       if (result.revokedFamilyId)
-        getRealtimeServer()
-          ?.in(`session:${result.revokedFamilyId}`)
-          .disconnectSockets(true);
+        getBroadcaster().disconnectFamily(result.revokedFamilyId);
       deleteCookie(c, refreshCookie, {
         path: "/api/auth",
         httpOnly: true,
@@ -217,8 +203,7 @@ const auth = new Hono<{ Variables: AuthVariables }>()
   })
   .post("/logout", trustedOrigin, async (c) => {
     const familyId = await revokeRefreshToken(getCookie(c, refreshCookie));
-    if (familyId)
-      getRealtimeServer()?.in(`session:${familyId}`).disconnectSockets(true);
+    if (familyId) getBroadcaster().disconnectFamily(familyId);
     deleteCookie(c, refreshCookie, {
       path: "/api/auth",
       httpOnly: true,

@@ -1,7 +1,6 @@
 import type { MiddlewareHandler } from "hono";
-import { verifyAccessToken } from "../lib/session.js";
+import { isAccessSessionLive, verifyAccessToken } from "../lib/session.js";
 import type { AccessClaims } from "../lib/session.js";
-import { prisma } from "../lib/db.js";
 import { errorBody } from "../lib/errors.js";
 
 export type AuthVariables = { userId: string; sessionId: string };
@@ -18,16 +17,9 @@ export const requireAuth: MiddlewareHandler<{
   } catch {
     return c.json(errorBody("UNAUTHENTICATED", "인증이 필요합니다"), 401);
   }
-  const session = await prisma.session.findUnique({
-    where: { id: claims.sessionId },
-    select: { userId: true, expiresAt: true, revokedAt: true },
-  });
-  if (
-    !session ||
-    session.userId !== claims.userId ||
-    session.revokedAt ||
-    session.expiresAt <= new Date()
-  ) {
+  // E2: the session behind a valid token is checked against the revocation registry and a
+  // bounded, short-lived cache of the `Session` row (lib/sessionCache.ts); a miss reads the row.
+  if (!(await isAccessSessionLive(claims))) {
     return c.json(errorBody("UNAUTHENTICATED", "인증이 필요합니다"), 401);
   }
   c.set("userId", claims.userId);

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "./lib/db.js";
-import { roomCreateLimiter } from "./lib/rateLimit.js";
+import { rateLimits } from "./lib/rateLimit.js";
 import app from "./app.js";
 import { saveMessage } from "./services/room.service.js";
 import {
@@ -85,7 +85,7 @@ describe("room detail, list, ownership, and read position (C1-C4)", () => {
   beforeAll(async () => {
     allowAllSends();
     // This file creates more rooms than the D1 hourly budget; the limiter has its own tests.
-    vi.spyOn(roomCreateLimiter, "hit").mockReturnValue({ allowed: true });
+    vi.spyOn(rateLimits.roomCreate, "hit").mockReturnValue({ allowed: true });
     realtime = await startRealtime();
     alice = await registerUser("alice");
     bob = await registerUser("bob");

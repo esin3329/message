@@ -517,6 +517,19 @@ _(보완)_ 표시는 모던 웹 가이드 관점에서 이번에 추가한 항�
 
 **예상 효과**: 읽기 위주 API의 DB 부하가 절반 수준으로 준다.
 
+**구현 결정(이 단계)**: 아래 경계가 모두 보존되므로 캐시를 켠다. 하나라도 깨지면 켜지 않는다.
+- **구조**: `requireAuth`는 JWT 검증 뒤 `isAccessSessionLive`(`lib/session.ts`)를 호출한다. 캐시는 `lib/sessionCache.ts`의 `SessionCache`로, `Session` 행의 `userId`·`familyId`·`expiresAt`만 담은 **최대 5,000개 LRU, TTL 30초**다. TTL 상한은 30초이며 생성자가 이를 넘는 값을 거부한다. TTL은 DB 조회 시각부터 재므로 캐시 적중이 수명을 늘리지 않는다. 폐기·만료·계정 불일치로 거절된 답은 캐시하지 않는다.
+- **즉시 폐기(이 프로세스가 결정한 폐기)**: `markFamilyRevoked`가 폐기를 결정하는 **같은 동기 구간**에서 그 계열의 캐시 항목을 모두 지운다(기록용 DB 쓰기보다 앞). 또한 `RevocationStore`를 **캐시 적중 때마다** 다시 확인하므로 캐시 무효화가 빠져도 폐기된 계열은 통과하지 못한다.
+- **DB 조회 중 폐기**: 조회가 끝난 직후, 같은 동기 구간에서 `RevocationStore`를 다시 확인한다. 조회가 시작된 뒤 폐기가 결정되었다면 읽은 행이 폐기 전 상태여도 거절한다. 조회 중에 무효화가 한 번이라도 일어났으면(세대 번호가 바뀜) 그 결과는 답에는 쓰되 캐시에는 넣지 않는다.
+- **만료**: 항목은 세션의 `expiresAt`보다 오래 살지 않고, 적중 때마다 현재 시각과 `expiresAt`을 비교한다. 조회 중에 만료 시각이 지나도 거절한다.
+- **소켓은 이 캐시를 쓰지 않는다**: 핸드셰이크, `setupConnection`, 전송 트랜잭션, `auth:refresh`는 E1 폐기 경계 위에 있으므로 지금처럼 DB를 직접 읽는다. E2는 REST 경로만 바꾼다.
+- **약해지는 점(수용)**: 이 프로세스 밖에서 일어난 변경(다른 인스턴스, 수동 SQL)은 **최대 30초** 늦게 보인다. 단일 프로세스 전제(H1)에서는 모든 폐기 경로(`rotateSession`의 재사용 감지, `revokeRefreshToken`)가 이 프로세스 안에서 표식을 거치므로 이 지연은 생기지 않는다. 여러 인스턴스로 가기 전에는 캐시를 없애거나 `RevocationStore` 공유와 함께 무효화를 공유해야 한다.
+- **테스트(성공 조건)**
+  - 단위(`sessionCache.unit.test.ts`): TTL 30초 초과 거부, TTL 경과·세션 만료 시 제외, LRU 한도, 계열 무효화. 적중 시 레지스트리 재확인(캐시 무효화 없이도 거절). 조회 중 폐기·조회 중 만료·조회 중 다른 계열 무효화. 시드 PRNG로 요청·조회·폐기의 순서를 300번 섞어, 폐기가 결정된 뒤 시작했거나 그때 조회 중이던 요청이 하나도 통과하지 않는다.
+  - 통합(`session-cache.integration.test.ts`): 같은 토큰 5회 요청에 세션 조회 1회. 캐시된 토큰이 로그아웃 직후, refresh 토큰 재사용으로 계열이 폐기된 직후 바로 401. 조회가 멈춘 사이 로그아웃이 끝나면 그 요청은 401이고 항목은 캐시되지 않는다. `expiresAt`이 TTL보다 가까우면 그 시각에 401. 프로세스 밖에서 쓴 폐기는 30초 안에 반영된다.
+  - 기존 폐기·소켓·경합 테스트가 모두 통과한다.
+- **효과 측정**: "DB 부하 절반"은 측정하지 않았다. 테스트가 확인하는 것은 반복 요청에서 세션 조회가 1회로 줄어든다는 점이다.
+
 #### E3. 실사용자 성능 지표(필드 데이터) 수집 — 난이도 하, P2 _(모던 웹 가이드 보완 항목)_
 
 **문제점**
@@ -764,6 +777,23 @@ Hono RPC 타입이 이미 있으므로, OpenAPI 생성(`hono-openapi`)을 도입
 **개선 내용**: 지금 당장 확장할 필요는 없다. 다만 (1) 이 전제를 README와 설계 문서에 명시하고, (2) 위 네 가지를 인터페이스(`RevocationStore`, `RateLimitStore`, `Broadcaster`)로 감싸 메모리 구현을 기본으로 둔다. 확장할 때는 Redis 구현과 `@socket.io/redis-adapter`로 갈아 끼운다. DB 전환(C7)과 같은 시점에 결정한다.
 
 **예상 효과**: 확장할 때 고쳐야 할 범위가 인터페이스 구현 교체로 한정된다.
+
+**구현 범위(이 단계)**: Redis와 다중 인스턴스는 도입하지 않는다. 경계만 인터페이스로 나누고 메모리 구현을 기본으로 둔다.
+
+| 인터페이스 | 위치 | 기본 구현 | 대체하는 상태 |
+| --- | --- | --- | --- |
+| `RevocationStore` (`mark`/`commit`/`rollback`/`isRevoked`) | `lib/revocationStore.ts` | `InMemoryRevocationStore` | `lib/session.ts`의 폐기 계열 레지스트리. `markFamilyRevoked` 등 기존 함수는 이 저장소 위의 얇은 진입점으로 남는다. |
+| `RateLimitStore` (`messageSend`, `roomCreate`, `register`, `refresh`, `loginAttempt`, `cspReport`, `loginFailures`) | `lib/rateLimit.ts` | `createInMemoryRateLimitStore()`, 프로세스 전역 `rateLimits` | 한도 저장소 전부. 로그인 시도 한도를 `hono-rate-limiter` 기본 메모리 저장소에서 같은 `SlidingWindowLimiter`로 옮겨 저장소를 하나로 모았다(분당 5회, 응답에 `Retry-After`). |
+| `Broadcaster` (`excludeFamily`/`restoreFamily`/`disconnectFamily`, `joinConversation`/`leaveConversation`/`dropConversation`, `emitPublic`/`emitToConversation`) | `lib/realtime.ts`(인터페이스), `ws/broadcast.ts`(Socket.IO 구현) | `createSocketBroadcaster(io)` | `getRealtimeServer()` 전역. REST 핸들러와 세션 코드는 `getBroadcaster()`로만 소켓에 닿는다. 서버를 붙이지 않으면 모든 메서드가 아무 일도 하지 않는다. |
+
+- **동기 계약**: 세 인터페이스의 메서드는 모두 **호출이 돌아온 시점에 효과가 적용되어 있어야** 한다. E1의 "발송 전에 결정된 폐기는 반드시 반영" 보장은 `markFamilyRevoked`의 `excludeFamily`(방 조작)와 이어지는 `emit`이 같은 동기 구간에 있다는 사실에서 나온다. 외부 adapter(`@socket.io/redis-adapter`)에서는 다른 인스턴스에 붙은 소켓의 방 조작이 메시지로 전달되어 호출 시점에 적용되지 않으므로, 구현만 갈아 끼우는 것으로는 이 계약을 지킬 수 없다. 그때는 발송 시점 검증이나 outbox를 다시 설계한다. 인터페이스와 코드 주석에 같은 전제를 적었다.
+- **in-memory 기본값과 한계**: 세 구현 모두 프로세스 메모리에 있고, 한도는 인스턴스마다 따로 센다(N개면 N배 완화). 폐기 사실도 다른 인스턴스에 전해지지 않는다. 그래서 지금은 인스턴스를 한 개만 띄운다(README "배포 메모").
+- **소켓 서버 내부는 그대로**: `message:new` 발송(`emitNow`)과 `exp:*` 버킷 관리는 소켓 서버 자체(`ws/socket.ts`)에 남는다. 이 경계는 Redis 도입 때 `Broadcaster`가 아니라 소켓 서버 설계에서 다룬다.
+- **테스트(성공 조건)**
+  - `RevocationStore`: 표식만 있어도 폐기로 보고, 마지막 시도가 롤백되면 풀리며, 다른 시도가 커밋한 폐기는 느린 시도의 롤백으로 지워지지 않는다(F01).
+  - `Broadcaster`: `excludeFamily` 직후 같은 동기 구간의 `emitPublic`이 그 계열에 전달되지 않고, `restoreFamily` 뒤에는 전달된다. 대화방 가입·탈퇴·삭제가 `emitToConversation` 수신자를 바꾸고, 서버가 없으면 호출이 아무 일도 하지 않는다.
+  - `RateLimitStore`: 한도가 서로, 그리고 프로세스 전역 저장소와 독립이고, 로그인 시도 5회/분·계정별 실패 지연이 그대로 동작한다.
+  - 기존 폐기·소켓·한도 통합 테스트가 모두 통과한다.
 
 ---
 

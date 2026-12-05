@@ -5,7 +5,8 @@ import { errorBody } from "./errors.js";
 // D1: in-memory abuse limits. State lives in this process only (one API instance), so a restart
 // forgives everyone; that is acceptable for abuse control and keeps the service dependency-free.
 // Every store is bounded: idle entries are swept periodically and a hard key cap evicts the
-// oldest entry, so an attacker rotating keys cannot grow memory without limit.
+// oldest entry, so an attacker rotating keys cannot grow memory without limit. H1 puts the whole
+// set behind `RateLimitStore` (bottom of this file).
 
 export type Clock = () => number;
 // Looked up on every call so fake timers that replace Date.now are honored.
@@ -273,31 +274,80 @@ export function limitRequests<E extends Env>(
 const hour = 60 * 60 * 1000;
 const minute = 60 * 1000;
 
-// `message:send`: burst of 10, then 5 per second per user.
-export const messageSendLimiter = new TokenBucket({
-  capacity: 10,
-  refillPerSecond: 5,
-});
-export const roomCreateLimiter = new SlidingWindowLimiter({
-  limit: 10,
-  windowMs: hour,
-});
-export const registerLimiter = new SlidingWindowLimiter({
-  limit: 5,
-  windowMs: hour,
-});
-export const refreshLimiter = new SlidingWindowLimiter({
-  limit: 10,
-  windowMs: minute,
-});
-// D4: CSP violation reports per address. A broken policy can make every page view report several
-// violations; this bounds what one address can write to the log.
-export const cspReportLimiter = new SlidingWindowLimiter({
-  limit: 60,
-  windowMs: minute,
-});
-export const loginFailureTracker = new LoginFailureTracker({
-  maxFailures: 20,
-  windowMs: 15 * minute,
-  baseDelayMs: 1000,
-});
+// H1: every abuse limit the API applies, behind one interface. The in-memory implementation
+// below is the only one and the default; the members keep to what the limiters of this file
+// answer synchronously. Contract for a replacement: one process-wide counter per key (this
+// implementation is per process, so N instances allow N times the limit — the reason the API
+// runs as a single instance), decisions made at call time, and nothing that blocks the caller.
+// A Redis-backed store would have to turn these calls into atomic scripts and make them
+// asynchronous, which also changes every caller (`limitRequests`, the socket send handler).
+export interface HitLimiter {
+  hit(key: string): Decision;
+}
+export interface TokenLimiter {
+  consume(key: string): Decision;
+}
+export interface LoginFailureLimiter {
+  check(key: string): Decision;
+  recordFailure(key: string): void;
+  reset(key: string): void;
+}
+export interface RateLimitStore {
+  // `message:send`: burst of 10, then 5 per second per user.
+  readonly messageSend: TokenLimiter;
+  readonly roomCreate: HitLimiter;
+  readonly register: HitLimiter;
+  readonly refresh: HitLimiter;
+  // D1: five login attempts per minute per username and address.
+  readonly loginAttempt: HitLimiter;
+  // D4: CSP violation reports per address. A broken policy can make every page view report
+  // several violations; this bounds what one address can write to the log.
+  readonly cspReport: HitLimiter;
+  // D1: per-account failure accounting, independent of the client address.
+  readonly loginFailures: LoginFailureLimiter;
+}
+
+export function createInMemoryRateLimitStore(
+  options: LimiterOptions = {},
+): RateLimitStore {
+  return {
+    messageSend: new TokenBucket({
+      ...options,
+      capacity: 10,
+      refillPerSecond: 5,
+    }),
+    roomCreate: new SlidingWindowLimiter({
+      ...options,
+      limit: 10,
+      windowMs: hour,
+    }),
+    register: new SlidingWindowLimiter({
+      ...options,
+      limit: 5,
+      windowMs: hour,
+    }),
+    refresh: new SlidingWindowLimiter({
+      ...options,
+      limit: 10,
+      windowMs: minute,
+    }),
+    loginAttempt: new SlidingWindowLimiter({
+      ...options,
+      limit: 5,
+      windowMs: minute,
+    }),
+    cspReport: new SlidingWindowLimiter({
+      ...options,
+      limit: 60,
+      windowMs: minute,
+    }),
+    loginFailures: new LoginFailureTracker({
+      ...options,
+      maxFailures: 20,
+      windowMs: 15 * minute,
+      baseDelayMs: 1000,
+    }),
+  };
+}
+
+export const rateLimits: RateLimitStore = createInMemoryRateLimitStore();

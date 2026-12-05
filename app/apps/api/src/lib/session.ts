@@ -2,7 +2,12 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db.js";
 import { env } from "./env.js";
-import { getRealtimeServer } from "./realtime.js";
+import { getBroadcaster } from "./realtime.js";
+import {
+  InMemoryRevocationStore,
+  type RevocationStore,
+} from "./revocationStore.js";
+import { SessionCache, createSessionAuthorizer } from "./sessionCache.js";
 
 const key = new TextEncoder().encode(env.JWT_SECRET);
 export const issuer = env.JWT_ISSUER;
@@ -17,57 +22,29 @@ export const graceWindowMs = 120_000;
 export const maxGraceUsesPerToken = 5;
 export const maxGraceStreak = 3;
 
-// In-process registry of session families revoked by this process (F01). A family is marked
-// synchronously at the moment revocation is decided — BEFORE the async DB write that records
-// it — so a broadcast continuation that runs after the revocation flow began observes the
-// revocation without an async gap. The DB stays authoritative across restarts; this registry
-// only closes the check/send race within a single process lifetime.
-// A committed revocation is recorded as a single boolean per family — one constant entry
-// regardless of how many revoke requests succeed afterwards (N09). A boolean alone is not
-// enough while attempts can still roll back: if attempt B commits its revocation and a
-// slower attempt A had marked the same family, A's rollback must not erase the record of
-// B's committed revocation, or a held stale batch could still be delivered (F01
-// mark-overwrite race). An entry therefore keeps the count of outstanding in-flight
-// attempts alongside the committed flag, and disappears only when no committed revocation
-// remains and every in-flight attempt has rolled back.
-type RevocationMark = {
-  committed: boolean;
-  pending: number;
-  committedAt: number;
-};
-const revokedFamilies = new Map<string, RevocationMark>();
-// Tracks marks made by attempts that are still inside their DB write, so a failed attempt
-// rolls back only marks it still owns (F01 unmark-ownership race).
-const pendingMarks = new Map<symbol, string>();
-let lastRegistrySweep = 0;
+// H1: process-local state behind swappable interfaces. The registry of session families revoked
+// by this process (F01) is marked synchronously at the moment revocation is decided — BEFORE the
+// async DB write that records it — so a broadcast continuation that runs after the revocation
+// flow began observes the revocation without an async gap. The DB stays authoritative across
+// restarts; the registry only closes the check/send race within a single process lifetime. See
+// `RevocationStore` for the synchronous, single-process contract.
+const revocations: RevocationStore = new InMemoryRevocationStore(
+  refreshLifetimeMs,
+);
+// E2: verified REST access tokens skip the `Session` read while the answer is cached. Revocation
+// decided here drops the family's entries in `markFamilyRevoked`, before anything else can run.
+const sessionCache = new SessionCache();
 
 export function markFamilyRevoked(familyId: string): symbol {
-  const owner = Symbol(familyId);
-  const existing = revokedFamilies.get(familyId);
-  if (existing) {
-    existing.pending += 1;
-  } else {
-    revokedFamilies.set(familyId, {
-      committed: false,
-      pending: 1,
-      committedAt: 0,
-    });
-  }
+  const owner = revocations.mark(familyId);
+  // E2: no cached answer may outlive the decision, and a read already in flight must not store
+  // its result (generation check). Same synchronous section as the mark.
+  sessionCache.invalidateFamily(familyId);
   // E1: every socket of the family stops receiving broadcasts from this synchronous moment,
   // the instant the revocation is decided and BEFORE the recording write. The in-memory adapter
   // joins rooms synchronously, so a later emit in the same tick cannot slip past it.
   // Moving to an asynchronous Redis adapter requires the H1 redesign.
-  getRealtimeServer()?.in(`session:${familyId}`).socketsJoin("revoked");
-  pendingMarks.set(owner, familyId);
-  const now = Date.now();
-  if (now - lastRegistrySweep < 60_000) return owner;
-  lastRegistrySweep = now;
-  // Entries become useless once the family's absolute expiry has passed; bound the map.
-  // `pending` marks are at most one per in-flight request, so only `committed` entries
-  // need their age swept — and a fresh mark must not push that sweep back (N09).
-  for (const [id, mark] of revokedFamilies)
-    if (mark.committed && now - mark.committedAt > refreshLifetimeMs)
-      revokedFamilies.delete(id);
+  getBroadcaster().excludeFamily(familyId);
   return owner;
 }
 
@@ -75,14 +52,7 @@ export function markFamilyRevoked(familyId: string): symbol {
 // remembered revoked with a constant-size entry; the attempt's own rollback token is
 // released because a committed revocation never rolls back (F01, N09).
 export function commitFamilyRevoked(familyId: string, owner: symbol): void {
-  if (!pendingMarks.delete(owner)) return;
-  const mark = revokedFamilies.get(familyId);
-  if (!mark) return;
-  if (!mark.committed) {
-    mark.committed = true;
-    mark.committedAt = Date.now();
-  }
-  mark.pending -= 1;
+  revocations.commit(familyId, owner);
 }
 
 // Rolls back an in-memory mark when the DB write meant to record it failed, so a family the
@@ -90,20 +60,31 @@ export function commitFamilyRevoked(familyId: string, owner: symbol): void {
 // Only the attempt's own mark is removed; the entry survives while a committed revocation
 // or another in-flight attempt still holds it (F01).
 export function unmarkFamilyRevoked(familyId: string, owner: symbol): void {
-  if (!pendingMarks.delete(owner)) return;
-  const mark = revokedFamilies.get(familyId);
-  if (!mark) return;
-  mark.pending -= 1;
-  if (!mark.committed && mark.pending <= 0) {
-    // No revocation of this family survived after all: let its sockets receive again (E1).
-    revokedFamilies.delete(familyId);
-    getRealtimeServer()?.in(`session:${familyId}`).socketsLeave("revoked");
-  }
+  // No revocation of this family survived after all: let its sockets receive again (E1).
+  if (revocations.rollback(familyId, owner))
+    getBroadcaster().restoreFamily(familyId);
 }
 
 export function isFamilyRevoked(familyId: string): boolean {
-  return revokedFamilies.has(familyId);
+  return revocations.isRevoked(familyId);
 }
+
+// E2: whether the session behind a verified access token is alive right now. Cached for at most
+// 30 s; revocation decided by this process, and expiry, are never delayed (see sessionCache.ts).
+export const isAccessSessionLive = createSessionAuthorizer({
+  cache: sessionCache,
+  revocations,
+  load: (sessionId) =>
+    prisma.session.findUnique({
+      where: { id: sessionId },
+      select: {
+        userId: true,
+        familyId: true,
+        expiresAt: true,
+        revokedAt: true,
+      },
+    }),
+});
 
 export type AccessClaims = { userId: string; sessionId: string };
 // `expiresAt` is the exact expiry of the signed token (whole seconds), so clients schedule
