@@ -12,6 +12,7 @@ import type {
 import { apiOrigin } from "./apiOrigin";
 import { authSession } from "./authSession";
 import { markSocketActive } from "./socketLifecycle";
+import { recordAckRoundTrip } from "./vitals/appMetrics";
 import { setSocketPhase } from "./connectionState";
 import { HeadsPoller, type HeadsResult, type RoomHead } from "./messageSync";
 import {
@@ -94,6 +95,7 @@ function bindQueueTransport(token: string): void {
     userId: userIdFromToken(token),
     isConnected: () => socket?.connected ?? false,
     send: (payload, done) => {
+      const sentAt = performance.now();
       socket
         ?.timeout(ackTimeoutMs)
         .emit("message:send", payload, (timeoutError, result) => {
@@ -103,6 +105,8 @@ function bindQueueTransport(token: string): void {
             const { code, message, retryAfterMs } = result.error;
             outcome = { kind: "error", code, message, retryAfterMs };
           } else outcome = { kind: "ok", message: result };
+          // E3: only the elapsed time and the outcome class are recorded, never the message.
+          recordAckRoundTrip(performance.now() - sentAt, outcome.kind);
           done(outcome);
         });
     },

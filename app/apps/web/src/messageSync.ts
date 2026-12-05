@@ -1,4 +1,5 @@
 import type { ChatMessage } from "./types";
+import { recordResync } from "./vitals/appMetrics";
 
 // B1/B2: incremental recovery runs after the socket has joined the room. Live rows wait
 // alongside the read and are reconciled against the same per-room sequence.
@@ -30,6 +31,8 @@ export class RoomSeqSync {
   private readonly live = new Map<number, ChatMessage>();
   private readingEpoch: number | undefined;
   private readonly loadingBoundaries = new Set<number>();
+  private readyCount = 0;
+  private resyncStartedAt: number | undefined;
 
   constructor(
     private readonly deps: RoomSeqSyncDeps,
@@ -51,6 +54,10 @@ export class RoomSeqSync {
     this.ready = lastSeq !== null;
     this.readOnReady = this.ready;
     this.knownHead = lastSeq ?? 0;
+    // The first ready of this room view is the initial load; every later one is a reconnect.
+    if (this.ready) this.readyCount += 1;
+    this.resyncStartedAt =
+      this.ready && this.readyCount > 1 ? performance.now() : undefined;
     this.settle();
   }
 
@@ -183,14 +190,26 @@ export class RoomSeqSync {
           this.deps.onBoundaries?.(this.boundaries);
         }
         this.publish(Math.max(after, head, rows.at(-1)?.seq ?? 0), rows);
-        if (this.live.size === 0 && this.knownHead <= (this.contiguous ?? 0))
+        if (this.live.size === 0 && this.knownHead <= (this.contiguous ?? 0)) {
+          this.finishResync(epoch, "ok");
           return;
+        }
       }
     } catch {
       // The next heads poll, session:ready or live gap can try again.
+      this.finishResync(epoch, "failed");
     } finally {
       if (this.readingEpoch === epoch) this.readingEpoch = undefined;
     }
+  }
+
+  // E3: a reconnect's gap fill is measured once, from session:ready to the first terminal
+  // result of that connection's read (caught up, or failed). A failure that a later poll
+  // repairs is not measured again.
+  private finishResync(epoch: number, outcome: "ok" | "failed"): void {
+    if (epoch !== this.epoch || this.resyncStartedAt === undefined) return;
+    recordResync(performance.now() - this.resyncStartedAt, outcome);
+    this.resyncStartedAt = undefined;
   }
 }
 

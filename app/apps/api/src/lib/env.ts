@@ -42,6 +42,17 @@ const schema = z.object({
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(0).default(10_000),
   // G3: interval of the `metrics` log line in milliseconds; 0 turns it off.
   METRICS_LOG_INTERVAL_MS: z.coerce.number().int().min(0).default(60_000),
+  // E3: field Web Vitals intake (POST /api/web-vitals). Off unless an operator turns it on; while
+  // off the route answers 404 like any unknown path and nothing is recorded.
+  WEB_VITALS_ENABLED: flag.default(false),
+  // E3: upper bound on accepted batches per minute for the whole process. Excess batches get 429
+  // and are counted in web_vitals.batches{result=rate_limited}.
+  WEB_VITALS_MAX_BATCHES_PER_MINUTE: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(100_000)
+    .default(600),
 });
 
 export type Env = z.infer<typeof schema>;
