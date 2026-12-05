@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { extractViolations, logViolation } from "../lib/cspReport.js";
+import { allowedOrigins } from "../lib/constants.js";
 import { errorBody } from "../lib/errors.js";
 import {
   clientAddress,
@@ -44,7 +45,8 @@ const cspReport = new Hono().post(
         400,
       );
     }
-    for (const violation of extractViolations(payload)) logViolation(violation);
+    for (const violation of extractViolations(payload, allowedOrigins))
+      logViolation(violation);
     return c.body(null, 204);
   },
 );

@@ -14,6 +14,8 @@ import {
 } from "socket.io-client";
 import app from "./app.js";
 import { prisma } from "./lib/db.js";
+import { logger, setLogSink } from "./lib/logger.js";
+import { metrics } from "./lib/metrics.js";
 import { setRealtimeServer } from "./lib/realtime.js";
 import type {
   ClientToServerEvents,
@@ -128,6 +130,65 @@ describe("refresh grace window (A1)", () => {
       expect(next.status).toBe(200);
     },
   );
+
+  it("logs a grace refresh as a fixed event without address, User-Agent or session family", async () => {
+    const account = await newAccount();
+    const lines: string[] = [];
+    const previousLevel = logger.level;
+    logger.level = "warn";
+    setLogSink((line) => lines.push(line));
+    metrics.reset();
+    try {
+      expect((await refresh(account.cookie)).status).toBe(200);
+      const graceResponse = await app.request(
+        "/api/auth/refresh",
+        {
+          method: "POST",
+          headers: {
+            Cookie: `refreshToken=${account.cookie}`,
+            Origin: "http://localhost:5173",
+            "User-Agent": "synthetic-secret-agent",
+            "X-Forwarded-For": "203.0.113.99",
+          },
+        },
+        { incoming: { socket: { remoteAddress: "203.0.113.98" } } },
+      );
+      expect(graceResponse.status).toBe(200);
+      const familyId = (
+        await prisma.session.findFirst({
+          where: { user: { username: account.username } },
+          select: { familyId: true },
+        })
+      )?.familyId;
+      expect(familyId).toBeTruthy();
+
+      const output = lines.join("");
+      for (const secret of [
+        "synthetic-secret-agent",
+        "203.0.113.99",
+        "203.0.113.98",
+        familyId!,
+        account.cookie,
+        account.username,
+      ])
+        expect(output).not.toContain(secret);
+      const graceLines = lines
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((line) => line.event === "refresh.grace");
+      expect(graceLines).toEqual([
+        {
+          level: "warn",
+          time: expect.any(String),
+          event: "refresh.grace",
+          requestId: graceResponse.headers.get("X-Request-Id"),
+        },
+      ]);
+      expect(metrics.snapshot().counters["auth.refresh_grace"]).toBe(1);
+    } finally {
+      logger.level = previousLevel;
+      setLogSink(undefined);
+    }
+  });
 
   it("recovers a lost first response and rotates on to R3", async () => {
     const account = await newAccount();

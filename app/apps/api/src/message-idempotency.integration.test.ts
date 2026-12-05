@@ -10,6 +10,8 @@ import {
 } from "vitest";
 import { Prisma } from "./generated/prisma/client.js";
 import { prisma } from "./lib/db.js";
+import { logger, setLogSink } from "./lib/logger.js";
+import type { ChatMessage } from "./ws/events.js";
 import {
   purgeExpiredSendKeys,
   sendKeyRetentionMs,
@@ -350,20 +352,34 @@ describe("message send idempotency (B1)", () => {
   });
 
   it("acks and stores the message when the broadcast throws, logging the failure", async () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const lines: string[] = [];
+    const previousLevel = logger.level;
+    logger.level = "error";
+    setLogSink((line) => lines.push(line));
     failBroadcast = (text) => text === "lost broadcast";
     const clientId = randomUUID();
-    const sent = expectMessage(
-      await sendMessage(aliceSocket, {
-        roomId,
-        text: "lost broadcast",
-        clientId,
+    let sent: ChatMessage;
+    try {
+      sent = expectMessage(
+        await sendMessage(aliceSocket, {
+          roomId,
+          text: "lost broadcast",
+          clientId,
+        }),
+      );
+    } finally {
+      logger.level = previousLevel;
+      setLogSink(undefined);
+    }
+    expect(lines.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({
+        event: "socket.broadcast_failed",
+        errorKind: "error",
       }),
-    );
-    expect(error).toHaveBeenCalledWith(
-      "message broadcast failed",
-      expect.any(Error),
-    );
+    ]);
+    // Only the class is logged: neither the error message nor the message text.
+    expect(lines.join("")).not.toContain("injected broadcast failure");
+    expect(lines.join("")).not.toContain("lost broadcast");
     expect(await prisma.message.count({ where: { id: sent.id } })).toBe(1);
     // The receiver got nothing in real time.
     await new Promise((resolve) => setTimeout(resolve, 100));

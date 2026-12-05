@@ -34,6 +34,14 @@ const schema = z.object({
   // D4: security headers. CSP starts as report-only and is switched to enforce once clean.
   CSP_MODE: z.enum(["report-only", "enforce"]).default("report-only"),
   HSTS_MAX_AGE: z.coerce.number().int().min(0).default(31_536_000),
+  // G3: log level (pino names); unset means "info", or "silent" under NODE_ENV=test.
+  LOG_LEVEL: z
+    .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
+    .optional(),
+  // G3: how long a graceful shutdown waits for sockets and requests before it forces them closed.
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(0).default(10_000),
+  // G3: interval of the `metrics` log line in milliseconds; 0 turns it off.
+  METRICS_LOG_INTERVAL_MS: z.coerce.number().int().min(0).default(60_000),
 });
 
 export type Env = z.infer<typeof schema>;
