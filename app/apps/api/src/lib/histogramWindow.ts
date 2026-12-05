@@ -33,7 +33,9 @@ import {
 // A window is the sum of the differences of consecutive snapshots (the first snapshot is the
 // baseline; `fromStart` counts it from zero). Every difference must itself be a well-formed
 // cumulative histogram (see `subtractHistogram`); otherwise its GROUP is excluded from the
-// result, for good. Other groups are kept.
+// result, for good. A group of a metric with `requiredBounds` (the rating thresholds) that does
+// not have all of them as bucket bounds is excluded too (`missing_threshold`), whatever its
+// sample count. Other groups are kept.
 //
 // Handled input is counted, and any LOSS makes the result incomplete (`complete: false`):
 // - lost, each counted in `skipped`: `legacy` (no run/seq), `malformed` (field/histogram of a
@@ -48,7 +50,7 @@ import {
 // NOT detectable, so NOT guaranteed: snapshots lost before the first or after the last accepted
 // line (a truncated log looks complete), and a whole lifetime that is absent from the input.
 
-export type Exclusion = DeltaFailure;
+export type Exclusion = DeltaFailure | "missing_threshold";
 export type WindowErrorCode = "second_run" | "series_limit";
 
 export class WindowError extends Error {
@@ -67,6 +69,9 @@ export type WindowOptions = {
   // Groups are series (`name{label=value}`) instead of metric names.
   bySeries?: boolean;
   maxSeries?: number;
+  // Bucket bounds a group must have, by metric name (lib/vitalThresholds.ts for the Core Web
+  // Vitals). A group of that metric without all of them is excluded as `missing_threshold`.
+  requiredBounds?: Readonly<Record<string, readonly number[]>>;
 };
 
 export type SkipKind =
@@ -287,14 +292,32 @@ export class HistogramWindow {
     addHistogram(group.total, difference.delta);
   }
 
+  // A group of a metric with `requiredBounds` that lacks any of them cannot be rated: it is
+  // excluded whatever its sample count (a tiny sample included), checked here so that nothing
+  // is printed before it. Other kinds of metrics have no required bounds and are not touched.
+  private missingBounds(name: string, group: Group): Exclusion | undefined {
+    const metric = name.split("{", 1)[0]!;
+    const required = Object.hasOwn(this.options.requiredBounds ?? {}, metric)
+      ? this.options.requiredBounds![metric]
+      : undefined;
+    return required?.some(
+      (bound) => !Object.hasOwn(group.total.buckets, String(bound)),
+    )
+      ? "missing_threshold"
+      : undefined;
+  }
+
   result(): WindowResult {
     const groups = [...this.groups]
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, group]) => ({
-        name,
-        histogram: group.total,
-        ...(group.excluded ? { excluded: group.excluded } : {}),
-      }));
+      .map(([name, group]) => {
+        const excluded = group.excluded ?? this.missingBounds(name, group);
+        return {
+          name,
+          histogram: group.total,
+          ...(excluded ? { excluded } : {}),
+        };
+      });
     const summary = structuredClone(this.counters);
     const reasons: string[] = lossKinds.filter(
       (kind) => summary.skipped[kind] > 0,

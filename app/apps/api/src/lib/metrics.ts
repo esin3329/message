@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { logger } from "./logger.js";
+import { vitalThresholds } from "./vitalThresholds.js";
 
 // G3: in-process metrics. There is no scrape endpoint on purpose (nothing to expose or protect):
 // the numbers leave the process as periodic `metrics` log lines (see startMetricsReporter) that
@@ -304,15 +305,25 @@ metrics.define({ type: "counter", name: "auth.refresh_grace", unit: "count" });
 // page (4) x target (4) at most. Operators sum series with the same metric name for the overall
 // distribution (docs/web-vitals.md).
 //
-// Bounds include the "good" and "poor" thresholds at the 75th percentile: LCP 2500 / 4000 ms,
-// INP 200 / 500 ms, CLS 0.1 / 0.25 (unitless score). Because a threshold is a bound, "is p75
+// Bounds include the "good" and "poor" thresholds at the 75th percentile (lib/vitalThresholds.ts,
+// the single definition the reader tool uses too): LCP 2500 / 4000 ms, INP 200 / 500 ms,
+// CLS 0.1 / 0.25 (unitless score). Because a threshold is a bound, "is p75
 // within the threshold" is answered exactly from the buckets (`le=threshold` holds at least
 // 75 % of the samples); only the p75 value itself is an interpolation inside one bucket.
 metrics.define({
   type: "histogram",
   name: "web_vitals.lcp",
   unit: "ms",
-  buckets: [500, 1000, 1500, 2000, 2500, 3000, 4000, 6000],
+  buckets: [
+    500,
+    1000,
+    1500,
+    2000,
+    vitalThresholds["web_vitals.lcp"]!.good,
+    3000,
+    vitalThresholds["web_vitals.lcp"]!.poor,
+    6000,
+  ],
   labels: ["page"],
   maxSeries: 4,
 });
@@ -320,7 +331,15 @@ metrics.define({
   type: "histogram",
   name: "web_vitals.inp",
   unit: "ms",
-  buckets: [50, 100, 150, 200, 300, 500, 1000],
+  buckets: [
+    50,
+    100,
+    150,
+    vitalThresholds["web_vitals.inp"]!.good,
+    300,
+    vitalThresholds["web_vitals.inp"]!.poor,
+    1000,
+  ],
   labels: ["page", "target"],
   maxSeries: 16,
 });
@@ -328,7 +347,15 @@ metrics.define({
   type: "histogram",
   name: "web_vitals.cls",
   unit: "score",
-  buckets: [0.01, 0.05, 0.1, 0.15, 0.25, 0.5, 1],
+  buckets: [
+    0.01,
+    0.05,
+    vitalThresholds["web_vitals.cls"]!.good,
+    0.15,
+    vitalThresholds["web_vitals.cls"]!.poor,
+    0.5,
+    1,
+  ],
   labels: ["page"],
   maxSeries: 4,
 });

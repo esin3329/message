@@ -1,7 +1,8 @@
 import { serialize } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { HistogramWindow, WindowError } from "./histogramWindow.js";
-import type { HistogramSnapshot } from "./metrics.js";
+import { metrics as shared, type HistogramSnapshot } from "./metrics.js";
+import { requiredVitalBounds, vitalThresholds } from "./vitalThresholds.js";
 
 // A cumulative `metrics` histogram holding `count` samples, all of them <= 100 ms.
 function fast(count: number): HistogramSnapshot {
@@ -354,6 +355,106 @@ describe("a difference that is no distribution excludes its group, not the other
       line("a", 2, { [key]: changed }),
     ]);
     expect(window.result().groups[0]!.excluded).toBe("schema_changed");
+  });
+});
+
+describe("rating thresholds must be bucket bounds of their group", () => {
+  // A valid cumulative histogram with the given bounds, `count` samples, all in the first one.
+  function withBounds(bounds: string[], count: number): HistogramSnapshot {
+    return {
+      unit: "ms",
+      count,
+      sum: 0,
+      max: 0,
+      buckets: {
+        ...Object.fromEntries(bounds.map((bound) => [bound, count])),
+        "+Inf": count,
+      },
+    };
+  }
+  const lcp = "web_vitals.lcp{page=room}";
+  const cls = "web_vitals.cls{page=room}";
+  const inp = "web_vitals.inp{page=room,target=button}";
+  const options = {
+    fromStart: true,
+    requiredBounds: requiredVitalBounds,
+  };
+  const kept = (window: HistogramWindow, name: string) =>
+    window.result().groups.find((group) => group.name === name)!;
+
+  it("excludes a group that lacks a threshold, large or tiny sample, and keeps the good ones", () => {
+    const window = new HistogramWindow(options);
+    feedAll(window, [
+      line("a", 1, {
+        // 4000 is missing: valid histogram, 150 samples.
+        [lcp]: withBounds(["500", "2500", "6000"], 150),
+        // 0.25 is missing: 3 samples.
+        [cls]: withBounds(["0.1", "0.5"], 3),
+        [inp]: withBounds(["200", "500", "1000"], 120),
+        [key]: fast(9),
+      }),
+    ]);
+    expect(kept(window, "web_vitals.lcp").excluded).toBe("missing_threshold");
+    expect(kept(window, "web_vitals.cls").excluded).toBe("missing_threshold");
+    expect(kept(window, "web_vitals.inp").excluded).toBeUndefined();
+    expect(kept(window, "web_vitals.inp").histogram.count).toBe(120);
+    // Another kind of metric has no required bounds and is not touched.
+    expect(kept(window, "client.send_ack_rtt").excluded).toBeUndefined();
+    expect(window.result()).toMatchObject({
+      complete: false,
+      reasons: ["excluded"],
+    });
+  });
+
+  it("excludes a group with no samples at all, because its shape is already known", () => {
+    const window = new HistogramWindow(options);
+    window.feed(line("a", 1, { [lcp]: withBounds(["500"], 0) }));
+    expect(kept(window, "web_vitals.lcp").excluded).toBe("missing_threshold");
+  });
+
+  it("checks every series when groups are series", () => {
+    const window = new HistogramWindow({ ...options, bySeries: true });
+    feedAll(window, [
+      line("a", 1, {
+        [lcp]: withBounds(["2500", "4000"], 5),
+        "web_vitals.lcp{page=auth}": withBounds(["2500"], 5),
+      }),
+    ]);
+    expect(kept(window, lcp).excluded).toBeUndefined();
+    expect(kept(window, "web_vitals.lcp{page=auth}").excluded).toBe(
+      "missing_threshold",
+    );
+  });
+
+  it("a delta failure keeps its own reason, and without requiredBounds nothing is checked", () => {
+    const bare = new HistogramWindow({ fromStart: true });
+    bare.feed(line("a", 1, { [lcp]: withBounds(["500"], 5) }));
+    expect(bare.result().groups[0]!.excluded).toBeUndefined();
+    const checked = new HistogramWindow(options);
+    feedAll(checked, [
+      line("a", 1, { [lcp]: withBounds(["2500", "4000"], 10) }),
+      line("a", 2, { [lcp]: withBounds(["2500", "4000"], 5) }),
+    ]);
+    expect(kept(checked, "web_vitals.lcp").excluded).toBe("counter_decrease");
+  });
+
+  it("the shared definitions carry every threshold as a bound", () => {
+    shared.reset();
+    for (const [name, { good, poor }] of Object.entries(vitalThresholds)) {
+      shared.observe(
+        name,
+        good,
+        name === "web_vitals.inp"
+          ? { page: "room", target: "button" }
+          : { page: "room" },
+      );
+      const histogram = Object.entries(shared.snapshot().histograms).find(
+        ([series]) => series.startsWith(`${name}{`),
+      )![1];
+      for (const bound of [good, poor])
+        expect(Object.hasOwn(histogram.buckets, String(bound))).toBe(true);
+    }
+    shared.reset();
   });
 });
 

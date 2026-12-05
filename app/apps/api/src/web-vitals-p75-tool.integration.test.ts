@@ -83,6 +83,67 @@ describe("web-vitals-p75 tool", () => {
     expect(out).toContain("# complete=true");
   });
 
+  it("a group without its rating thresholds is excluded explicitly, the others are rated, exit 3", async () => {
+    // Valid cumulative histograms whose bounds lack a threshold: lcp (150 samples, no 4000),
+    // cls (3 samples, no 0.25). inp has both of its thresholds. ack is another kind of metric.
+    const grow = (
+      seq: number,
+      scale: number,
+      lcpBounds: number[],
+      clsBounds: number[],
+    ) => {
+      const series = (bounds: number[], count: number) => ({
+        count,
+        buckets: {
+          ...Object.fromEntries(bounds.map((bound) => [String(bound), count])),
+          "+Inf": count,
+        },
+      });
+      return JSON.stringify({
+        event: "metrics",
+        run: "r",
+        runStartedAt: 1,
+        seq,
+        histograms: {
+          "web_vitals.lcp{page=room}": series(lcpBounds, 100 * scale),
+          "web_vitals.cls{page=room}": series(clsBounds, scale),
+          "web_vitals.inp{page=room,target=button}": series(
+            [200, 500],
+            100 * scale,
+          ),
+          "client.send_ack_rtt{outcome=ok}": series([100, 200], 100 * scale),
+        },
+      });
+    };
+    const input = [
+      grow(1, 1, [500, 2500, 6000], [0.1, 0.5]),
+      grow(2, 2, [500, 2500, 6000], [0.1, 0.5]),
+      grow(3, 3, [500, 2500, 6000], [0.1, 0.5]),
+    ].join("\n");
+    for (const args of [[], ["--series"]]) {
+      const { code, out, err } = await runTool(input, args);
+      expect(err).toBe("");
+      expect(code).toBe(3);
+      expect(out).toMatch(
+        /web_vitals\.lcp(\{page=room\})?\texcluded=missing_threshold/,
+      );
+      expect(out).toMatch(
+        /web_vitals\.cls(\{page=room\})?\texcluded=missing_threshold/,
+      );
+      expect(out).toMatch(
+        /web_vitals\.inp[^\n]*\tsamples=200\t[^\n]*rating=good/,
+      );
+      expect(out).toMatch(
+        /client\.send_ack_rtt[^\n]*\tsamples=200\t[^\n]*rating=n\/a/,
+      );
+      expect(out).toContain("# complete=false incomplete=excluded");
+      // The summary and the verdict come out after the check, in this order.
+      expect(out.indexOf("# complete=false")).toBeLessThan(
+        out.indexOf("web_vitals.lcp"),
+      );
+    }
+  });
+
   it("a second run is refused with exit 2 and no distribution", async () => {
     const { code, out, err } = await runTool(
       [clean[0], snapshot("run-b", 1, 50)].join("\n"),

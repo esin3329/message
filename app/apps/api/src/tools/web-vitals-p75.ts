@@ -24,18 +24,20 @@
 import { BoundedLines } from "../lib/boundedLines.js";
 import { p75, rate } from "../lib/histogramQuantile.js";
 import { HistogramWindow, WindowError } from "../lib/histogramWindow.js";
+import {
+  requiredVitalBounds,
+  vitalThresholds,
+} from "../lib/vitalThresholds.js";
 
-// 75th percentile thresholds of Core Web Vitals; both are bucket bounds in metrics.ts.
-const thresholds: Record<string, { good: number; poor: number }> = {
-  "web_vitals.lcp": { good: 2500, poor: 4000 },
-  "web_vitals.inp": { good: 200, poor: 500 },
-  "web_vitals.cls": { good: 0.1, poor: 0.25 },
-};
 const maxLineBytes = 1_048_576;
 
+// The rating thresholds are bucket bounds by definition (lib/vitalThresholds.ts feeds the bucket
+// definitions in lib/metrics.ts). A group without them, for instance from a log of another
+// version, is excluded before anything is printed instead of being rated.
 const aggregator = new HistogramWindow({
   fromStart: process.argv.includes("--from-start"),
   bySeries: process.argv.includes("--series"),
+  requiredBounds: requiredVitalBounds,
 });
 
 const lines = new BoundedLines(maxLineBytes, {
@@ -85,7 +87,7 @@ for (const { name, histogram, excluded } of groups) {
     console.log(`${name}\tsamples=0${marker}`);
     continue;
   }
-  const limit = thresholds[name.split("{", 1)[0]!];
+  const limit = vitalThresholds[name.split("{", 1)[0]!];
   const rating = limit ? rate(histogram, limit) : "n/a";
   const range = Number.isFinite(result.upper)
     ? `(${result.lower}, ${result.upper}]`
