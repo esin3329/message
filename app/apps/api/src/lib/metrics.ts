@@ -266,25 +266,76 @@ metrics.define({
 // A1: refresh requests answered from the grace window (no client identifiers are attached).
 metrics.define({ type: "counter", name: "auth.refresh_grace", unit: "count" });
 
-// E3: field Core Web Vitals. Bounds include the "good" and "poor" thresholds at the 75th
-// percentile: LCP 2500 / 4000 ms, INP 200 / 500 ms, CLS 0.1 / 0.25 (unitless score).
+// E3: field Core Web Vitals and app-specific client timings, reported by browsers through
+// POST /api/web-vitals (routes/web-vitals.ts) and read back from the same `metrics` log lines.
+// Every label value comes from a closed set that the route validates before recording
+// (lib/webVitals.ts), so the series count is bounded by the product of those sets:
+// page (4) x target (4) at most. Operators sum series with the same metric name for the overall
+// distribution (docs/web-vitals.md).
+//
+// Bounds include the "good" and "poor" thresholds at the 75th percentile: LCP 2500 / 4000 ms,
+// INP 200 / 500 ms, CLS 0.1 / 0.25 (unitless score). Because a threshold is a bound, "is p75
+// within the threshold" is answered exactly from the buckets (`le=threshold` holds at least
+// 75 % of the samples); only the p75 value itself is an interpolation inside one bucket.
 metrics.define({
   type: "histogram",
   name: "web_vitals.lcp",
   unit: "ms",
   buckets: [500, 1000, 1500, 2000, 2500, 3000, 4000, 6000],
+  labels: ["page"],
+  maxSeries: 4,
 });
 metrics.define({
   type: "histogram",
   name: "web_vitals.inp",
   unit: "ms",
   buckets: [50, 100, 150, 200, 300, 500, 1000],
+  labels: ["page", "target"],
+  maxSeries: 16,
 });
 metrics.define({
   type: "histogram",
   name: "web_vitals.cls",
   unit: "score",
   buckets: [0.01, 0.05, 0.1, 0.15, 0.25, 0.5, 1],
+  labels: ["page"],
+  maxSeries: 4,
+});
+// The three INP phases of the slowest interaction (input delay, processing, presentation),
+// attributed to a UI category only; never to a selector.
+metrics.define({
+  type: "histogram",
+  name: "web_vitals.inp_phase",
+  unit: "ms",
+  buckets: [10, 25, 50, 100, 200, 500, 1000],
+  labels: ["phase", "target"],
+  maxSeries: 12,
+});
+// B1/B2 effect on real devices: message:send to ack, and socket reconnect to a caught-up room.
+// `timeout` samples carry the ack timeout (10 s), so they sit in the last bucket.
+metrics.define({
+  type: "histogram",
+  name: "client.send_ack_rtt",
+  unit: "ms",
+  buckets: [25, 50, 100, 200, 500, 1000, 2500, 5000, 10_000],
+  labels: ["outcome"],
+  maxSeries: 3,
+});
+metrics.define({
+  type: "histogram",
+  name: "client.resync_gap_fill",
+  unit: "ms",
+  buckets: [100, 250, 500, 1000, 2500, 5000, 10_000, 30_000, 60_000],
+  labels: ["outcome"],
+  maxSeries: 2,
+});
+// Outcome of every POST /api/web-vitals that reached the handler.
+metrics.define({
+  type: "counter",
+  name: "web_vitals.batches",
+  unit: "count",
+  labels: ["result"],
+  maxSeries: 8,
 });
 
 // Logs one `metrics` line per interval. Returns the function that stops it. The timer is

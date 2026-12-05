@@ -6,6 +6,7 @@ import { apiSecurityHeaders } from "./lib/securityHeaders.js";
 import { errorBody, ApiError } from "./lib/errors.js";
 import auth from "./routes/auth.js";
 import cspReport from "./routes/csp-report.js";
+import webVitals from "./routes/web-vitals.js";
 import { allowedOrigins } from "./lib/constants.js";
 import rooms from "./routes/rooms.js";
 import health from "./routes/health.js";
@@ -34,6 +35,7 @@ const routes = new Hono()
   // G3: from here on a request is work that shutdown waits for (and refuses once it started).
   .use("*", trackRequests)
   .route("/api/csp-report", cspReport)
+  .route("/api/web-vitals", webVitals)
   .route("/api/auth", auth)
   .route("/api/rooms", rooms)
   .route("/api", health);
