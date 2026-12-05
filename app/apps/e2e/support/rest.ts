@@ -26,13 +26,19 @@ async function stringField(
   throw new Error(`response has no string "${field}" field`);
 }
 
-// Sign-ups are budgeted (D1 limits them per IP), so this runs once per account per E2E run, in
-// globalSetup. Tests reuse the accounts and create their own rooms.
-export async function registerAccount(prefix: string): Promise<Account> {
-  const account = {
+/** A username/password that satisfies the sign-up rules and has never been registered. */
+export function newAccount(prefix: string): Account {
+  return {
     username: uniqueName(prefix),
     password: `E2e-${randomBytes(12).toString("hex")}`,
   };
+}
+
+// Sign-ups are budgeted (D1 limits them per IP): globalSetup registers the shared accounts, then
+// the API restarts with a fresh budget (Stack.resetAbuseLimits) for the few scenarios that sign
+// up themselves, through this function or through the sign-up form.
+export async function registerAccount(prefix: string): Promise<Account> {
+  const account = newAccount(prefix);
   const context = await request.newContext({
     baseURL: webUrl,
     extraHTTPHeaders: headers,

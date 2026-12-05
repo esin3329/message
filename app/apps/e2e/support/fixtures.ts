@@ -2,6 +2,7 @@ import {
   test as base,
   type Browser,
   type BrowserContext,
+  type BrowserContextOptions,
   type Page,
 } from "@playwright/test";
 import { readAccounts, type Account, type Accounts } from "./env.js";
@@ -22,8 +23,11 @@ type Fixtures = {
 };
 type WorkerFixtures = { accounts: Accounts };
 
-export async function newSession(browser: Browser): Promise<Session> {
-  const context = await browser.newContext();
+export async function newSession(
+  browser: Browser,
+  options?: BrowserContextOptions,
+): Promise<Session> {
+  const context = await browser.newContext(options);
   const page = await context.newPage();
   const socket = await trackRealtime(page);
   return { context, page, socket };

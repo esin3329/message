@@ -20,6 +20,18 @@ export async function signIn(page: Page, account: Account): Promise<void> {
   await expect(page.getByRole("heading", { name: "둘러보기" })).toBeVisible();
 }
 
+/** Signs a new account up through the /signup form (it is signed in afterwards) and waits for /rooms. */
+export async function signUp(page: Page, account: Account): Promise<void> {
+  await page.goto("/signup");
+  await page.getByLabel("사용자명").fill(account.username);
+  await page.getByLabel("비밀번호", { exact: true }).fill(account.password);
+  await page.getByRole("button", { name: "계정 만들기" }).click();
+  await expect(page).toHaveURL(/\/rooms$/);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+    "어떤 이야기를 나눌까요?",
+  );
+}
+
 export function roomHeading(page: Page, roomName: string): Locator {
   return page.getByRole("heading", { level: 1, name: roomName });
 }

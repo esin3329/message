@@ -231,7 +231,8 @@ p {
 }
 .field-error {
   margin: -0.2rem 0 0.45rem;
-  color: var(--color-danger);
+  /* Small text: the shared danger colour (#b95f54) is 4.31:1 on the light card, below WCAG's 4.5:1. */
+  color: light-dark(#ad5449, var(--color-danger));
   font-size: 0.74rem;
 }
 .primary-button {
